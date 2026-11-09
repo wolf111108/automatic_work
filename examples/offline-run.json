@@ -1,0 +1,10 @@
+{
+  "objective": "离线系统骨架演练，所有内容和版本引用均为测试数据",
+  "mode": "dry_run",
+  "deadline_at": "2099-01-01T00:00:00Z",
+  "policy_bundle_ref": {"id": "fixture-policy", "version": "1.0.0", "digest": "fixture-only", "uri": "fixture:policy"},
+  "strategy_ref": {"id": "fixture-strategy", "version": "1.0.0", "digest": "fixture-only", "uri": "fixture:strategy"},
+  "memory_snapshot_ref": {"id": "fixture-memory-empty", "version": "1.0.0", "digest": "fixture-only", "uri": "fixture:memory"},
+  "capability_snapshot_ref": {"id": "fixture-no-capabilities", "version": "1.0.0", "digest": "fixture-only", "uri": "fixture:capabilities"},
+  "max_cost": {"currency": "CNY", "amount_minor": 0}
+}

@@ -7,7 +7,15 @@ unconfigured. A missing integration returns blocked, never fabricated success.
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from .contracts import ArtifactEnvelope, CheckResult, StageError, TaskRequest, utcnow
+from .contracts import (
+    ArtifactEnvelope,
+    CheckResult,
+    GenerationRecord,
+    SideEffect,
+    StageError,
+    TaskRequest,
+    utcnow,
+)
 from .storage import ObjectStore, canonical_bytes
 
 
@@ -16,6 +24,12 @@ class StageOutput:
     payload: dict | None = None
     checks: list[CheckResult] = field(default_factory=list)
     error: StageError | None = None
+    # Draft mode: billable model usage and external effects reported by the adapter.
+    generations: list[GenerationRecord] = field(default_factory=list)
+    side_effects: list[SideEffect] = field(default_factory=list)
+    # A paid adapter that timed out without knowing the provider outcome must set
+    # this; the engine keeps the reservation occupied and records unknown state.
+    cost_unknown: bool = False
 
 
 class StageAdapter(Protocol):
@@ -156,3 +170,42 @@ def offline_adapters() -> dict[str, StageAdapter]:
         "WF00": OfflinePlanner(),
         "WF01": OfflineResearch(),
     }
+
+
+def build_adapters(config, provider=None) -> dict[str, StageAdapter]:
+    """Configurable adapter registry; keeps the StageAdapter interface unchanged.
+
+    fixture mode reproduces offline_adapters() exactly. draft mode wires real
+    adapters where configured and leaves everything else explicitly blocked.
+    """
+    from .stages import STAGES
+
+    if not config.is_draft:
+        return offline_adapters()
+
+    adapters: dict[str, StageAdapter] = {stage: UnconfiguredAdapter() for stage in STAGES}
+    adapters["WF00"] = OfflinePlanner()
+    if config.research_mode == "real":
+        try:
+            from .research.agent import ResearchAdapter
+
+            adapters["WF01"] = ResearchAdapter(provider=provider, config=config)
+        except ImportError:  # module not implemented yet in this slice
+            pass
+    else:
+        adapters["WF01"] = OfflineResearch()
+    if config.verification_mode == "real":
+        try:
+            from .verification.agent import VerificationAdapter
+
+            adapters["WF02"] = VerificationAdapter(provider=provider, config=config)
+        except ImportError:
+            pass
+    if config.script_mode == "real":
+        try:
+            from .scripting.agent import ScriptAdapter
+
+            adapters["WF03"] = ScriptAdapter(provider=provider, config=config)
+        except ImportError:
+            pass
+    return adapters

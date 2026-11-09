@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .contracts import ArtifactRef, StageResult, TaskRequest, utcnow
 from .errors import WorkflowError
+from .migrations import migrate
 from .stages import STAGES, descendants
 
 
@@ -18,35 +19,13 @@ class Ledger:
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS runs (
-                    run_id TEXT PRIMARY KEY, schedule_key TEXT UNIQUE NOT NULL,
-                    fingerprint TEXT NOT NULL, config TEXT NOT NULL, stopped INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS tasks (
-                    task_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
-                    stage_id TEXT NOT NULL, state TEXT NOT NULL, request TEXT NOT NULL,
-                    result TEXT, lease_token TEXT, lease_until TEXT, UNIQUE(run_id, stage_id)
-                );
-                CREATE TABLE IF NOT EXISTS artifacts (
-                    artifact_id TEXT NOT NULL, revision INTEGER NOT NULL, task_id TEXT NOT NULL,
-                    ref TEXT NOT NULL, valid INTEGER NOT NULL DEFAULT 1,
-                    PRIMARY KEY(artifact_id,revision), FOREIGN KEY(task_id) REFERENCES tasks(task_id)
-                );
-                CREATE TABLE IF NOT EXISTS outbox (
-                    event_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, task_id TEXT,
-                    run_id TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,
-                    delivered INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS budgets (
-                    scope TEXT PRIMARY KEY, limit_minor INTEGER NOT NULL CHECK(limit_minor>=0)
-                );
-                CREATE TABLE IF NOT EXISTS reservations (
-                    reservation_id TEXT PRIMARY KEY, content_scope TEXT NOT NULL,
-                    daily_scope TEXT NOT NULL, amount_minor INTEGER NOT NULL CHECK(amount_minor>=0),
-                    cost_minor INTEGER, state TEXT NOT NULL
-                );
-            """)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self.applied_migrations = migrate(db)
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
 
     @contextmanager
     def connect(self):
@@ -314,6 +293,127 @@ class Ledger:
                 )
             ]
 
+    def recover_expired_lease(self, task_id: str):
+        """Requeue one expired running lease after reconciling its side effects.
+
+        A task whose last recorded result contains no unknown side effect and no
+        open paid reservation can safely return to ready. Anything uncertain
+        stays running-blocked for operator reconciliation; we never blind-retry.
+        """
+        with self.transaction() as db:
+            row = db.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not row:
+                raise WorkflowError("E_NOT_FOUND", "Task does not exist")
+            if (
+                row["state"] != "running"
+                or not row["lease_until"]
+                or row["lease_until"] > utcnow().isoformat()
+            ):
+                raise WorkflowError("E_TASK_STATE", "Only expired running leases can be recovered")
+            req = TaskRequest.model_validate_json(row["request"])
+            unknown_calls = db.execute(
+                "SELECT COUNT(*) FROM provider_calls WHERE task_id=? AND cost_status='unknown'",
+                (task_id,),
+            ).fetchone()[0]
+            if unknown_calls:
+                db.execute(
+                    "UPDATE tasks SET state='blocked',lease_token=NULL,lease_until=NULL WHERE task_id=?",
+                    (task_id,),
+                )
+                self.event(
+                    db,
+                    "task.lease_reconcile_blocked",
+                    req.run_id,
+                    task_id,
+                    reason="unknown provider costs require operator reconciliation",
+                )
+                return {"task_id": task_id, "state": "blocked", "next_action": "reconcile"}
+            db.execute(
+                "UPDATE tasks SET state='ready',lease_token=NULL,lease_until=NULL WHERE task_id=?",
+                (task_id,),
+            )
+            self.event(
+                db,
+                "task.lease_recovered",
+                req.run_id,
+                task_id,
+                from_state="running",
+                to_state="ready",
+            )
+            return {"task_id": task_id, "state": "ready", "next_action": "retry"}
+
+    def record_provider_call(
+        self,
+        request_key: str,
+        run_id: str,
+        task_id: str,
+        stage_id: str,
+        provider: str,
+        model: str,
+        provider_job_id: str | None,
+        input_tokens: int,
+        output_tokens: int,
+        cost_minor: int | None,
+        cost_status: str,
+        reservation_id: str | None,
+        prompt_digest: str,
+    ):
+        """Persist one billable model call; unknown cost is stored as NULL, never 0."""
+        if cost_status == "unknown":
+            cost_minor = None
+        with self.transaction() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO provider_calls VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    request_key,
+                    run_id,
+                    task_id,
+                    stage_id,
+                    provider,
+                    model,
+                    provider_job_id,
+                    input_tokens,
+                    output_tokens,
+                    cost_minor,
+                    cost_status,
+                    reservation_id,
+                    prompt_digest,
+                    utcnow().isoformat(),
+                ),
+            )
+
+    def provider_calls(self, run_id: str | None = None):
+        query = "SELECT * FROM provider_calls"
+        params = ()
+        if run_id:
+            query += " WHERE run_id=?"
+            params = (run_id,)
+        with self.connect() as db:
+            return [dict(r) for r in db.execute(query + " ORDER BY created_at", params)]
+
+    def reconcile_report(self):
+        """List everything an operator must reconcile: unknown costs and unknown effects."""
+        with self.connect() as db:
+            unknown_costs = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM provider_calls WHERE cost_status='unknown' ORDER BY created_at"
+                )
+            ]
+            unknown_reservations = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM reservations WHERE state='unknown' ORDER BY rowid"
+                )
+            ]
+            expired = self.expired_leases()
+        return {
+            "next_action": "reconcile",
+            "provider_calls_unknown_cost": unknown_costs,
+            "reservations_unknown": unknown_reservations,
+            "expired_leases": expired,
+        }
+
     def pending_events(self):
         with self.connect() as db:
             return [
@@ -331,7 +431,24 @@ class Ledger:
         if type(limit_minor) is not int or limit_minor < 0:
             raise WorkflowError("E_BUDGET", "Limit must be nonnegative integer minor units")
         with self.transaction() as db:
-            db.execute("INSERT INTO budgets VALUES (?,?)", (scope, limit_minor))
+            existing = db.execute(
+                "SELECT limit_minor FROM budgets WHERE scope=?", (scope,)
+            ).fetchone()
+            if existing and existing[0] != limit_minor:
+                # Lowering a budget that already has reservations could silently
+                # overcommit; require explicit reconciliation instead.
+                used = db.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN state='settled' THEN cost_minor ELSE amount_minor END),0)"
+                    " FROM reservations WHERE content_scope=? OR daily_scope=?",
+                    (scope, scope),
+                ).fetchone()[0]
+                if used > limit_minor:
+                    raise WorkflowError("E_BUDGET", "New limit is below already-committed usage")
+            db.execute(
+                "INSERT INTO budgets VALUES (?,?) "
+                "ON CONFLICT(scope) DO UPDATE SET limit_minor=excluded.limit_minor",
+                (scope, limit_minor),
+            )
 
     def reserve(self, reservation_id, content_scope, daily_scope, amount_minor):
         if type(amount_minor) is not int or amount_minor < 0:

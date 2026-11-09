@@ -1,0 +1,20 @@
+services:
+  n8n:
+    image: ${N8N_IMAGE:?Set an exact, verified n8n image tag or digest}
+    environment:
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY}
+      GENERIC_TIMEZONE: Asia/Shanghai
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+    ports:
+      - "127.0.0.1:5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    restart: unless-stopped
+    mem_limit: 1536m
+    cpus: 1
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  n8n_data:

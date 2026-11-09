@@ -1,0 +1,55 @@
+{
+  "name": "WF04-worker",
+  "nodes": [
+    {
+      "id": "90d17a6f-4c6e-56b3-8d42-27691481a02b",
+      "name": "WF04 TaskRequest",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "8a69277e-7336-53a8-bd9a-11e1fbd33bc3",
+      "name": "WF04 Execute",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ \"http://api:8000/stages/WF04/tasks/\" + $json.task_id + \"/execute\" }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "WF04 TaskRequest": {
+      "main": [
+        [
+          {
+            "node": "WF04 Execute",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

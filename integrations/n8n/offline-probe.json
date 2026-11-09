@@ -1,0 +1,147 @@
+{
+  "name": "offline-probe",
+  "nodes": [
+    {
+      "id": "8e1fcd73-13c4-5d7f-bc80-5caa897c7f35",
+      "name": "Manual offline probe",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "b7bd21c0-092a-57bc-8765-0ae2d2086076",
+      "name": "Create offline run",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:8000/runs",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({schedule_key: \"n8n-fixture-\" + $execution.id, objective: \"n8n offline infrastructure probe\"}) }}"
+      }
+    },
+    {
+      "id": "181d629d-ec8f-5e6f-a5ed-369c247285ae",
+      "name": "Advance WF00",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ \"http://api:8000/runs/\" + $json.run_id + \"/advance\" }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      }
+    },
+    {
+      "id": "b828c8a2-9fe8-5e11-99c6-bbd7e15febd9",
+      "name": "Advance WF01",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ \"http://api:8000/runs/\" + $json.run_id + \"/advance\" }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      }
+    },
+    {
+      "id": "2cb3b7ad-6177-5d61-8398-cd3e7a811441",
+      "name": "Advance WF02",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ \"http://api:8000/runs/\" + $json.run_id + \"/advance\" }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Manual offline probe": {
+      "main": [
+        [
+          {
+            "node": "Create offline run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create offline run": {
+      "main": [
+        [
+          {
+            "node": "Advance WF00",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Advance WF00": {
+      "main": [
+        [
+          {
+            "node": "Advance WF01",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Advance WF01": {
+      "main": [
+        [
+          {
+            "node": "Advance WF02",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

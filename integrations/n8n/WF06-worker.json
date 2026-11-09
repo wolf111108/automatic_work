@@ -1,0 +1,55 @@
+{
+  "name": "WF06-worker",
+  "nodes": [
+    {
+      "id": "2d704ff0-8acd-5ce1-9c0a-329f989b4606",
+      "name": "WF06 TaskRequest",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "453dee78-dcf7-5ae2-94c4-27d8d5ac3fe6",
+      "name": "WF06 Execute",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ \"http://api:8000/stages/WF06/tasks/\" + $json.task_id + \"/execute\" }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "WF06 TaskRequest": {
+      "main": [
+        [
+          {
+            "node": "WF06 Execute",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

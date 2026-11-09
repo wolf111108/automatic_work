@@ -1,8 +1,26 @@
 # automatic_work · 自主内容工作流架构
 
-版本：0.1.0｜设计基线：2026-11-04｜阶段：架构与协议设计，尚未实现或上线
+版本：0.2.0｜设计基线：2026-11-04｜实施基线：2026-11-09｜阶段：可运行离线骨架，未上线
 
-面向抖音的 Agent 内容生产系统：把选题、取证、脚本、视觉与动画、配音与配乐、剪辑、审核、发布、分析、经验回填及归档连接成可追溯的闭环。本仓库目前只交付 Markdown 架构文档、交付协议和工具操作规程；不包含可运行程序、n8n 导出文件、部署脚本或实际账号数据。
+面向抖音的 Agent 内容生产系统：把选题、取证、脚本、视觉与动画、配音与配乐、剪辑、审核、发布、分析、经验回填及归档连接成可追溯的闭环。本仓库包含三层架构文档、Python 运行骨架、HTTP/CLI 入口、n8n 模板及容器配置。当前只执行零费用、零外部副作用的离线样例；真实内容生产、供应商接入和发布尚未实现。
+
+
+## 快速运行
+
+需要 Python 3.11+。首次安装建议使用独立虚拟环境：
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.lock -r requirements-dev.lock
+python -m pip install --no-deps -e .
+automatic-work --data-dir var demo --key first-demo
+pytest -q
+```
+
+预期：WF00、WF01 完成离线结构交接，WF02 返回 `blocked/E_CAPABILITY_UNCONFIGURED`，其余业务环节不启动。样例没有真实证据、账号、媒体、模型调用或发布回执；这一阻塞用于验证系统不会把未接入的环节伪装为成功。重复使用相同 key 会恢复同一运行。
+
+代码入口：[实施说明](docs/IMPLEMENTATION.md) · [开发指南](docs/DEVELOPMENT.md) · [验证记录](docs/VALIDATION.md) · [n8n 接入](integrations/n8n/README.md)。
 
 ## 1. 目标与范围
 
@@ -107,7 +125,7 @@ automatic_work/
     └── <能力名称>/SKILL.md
 ```
 
-运行时另设制品存储、任务账本、凭据存储和记忆索引。素材、音视频、数据库、日志、个人信息与密钥不提交到本仓库；运行目录的规划见 [记忆与归档](protocols/MEMORY_AND_ARCHIVE.md)。这里出现的 JSON 字段和文件名是未来交付协议，并不表示仓库已有运行数据或代码。
+运行时另设制品存储、任务账本、凭据存储和记忆索引。素材、音视频、数据库、日志、个人信息与密钥不提交到本仓库；运行目录的规划见 [记忆与归档](protocols/MEMORY_AND_ARCHIVE.md)。契约对应 `src/automatic_work/contracts.py` 和 `payloads.py`；运行数据仍只写入配置的数据目录。生成 JSON Schema 的命令见实施说明。
 
 ## 7. 首期落地与扩展
 
@@ -120,3 +138,20 @@ automatic_work/
 ## 8. 从哪里开始阅读
 
 首次阅读：本页 → [L2 协议索引](protocols/README.md) → [通用交付契约](protocols/CONTRACTS.md) → 对应环节 → 对应技能。工程实施前阅读 [运行协议](protocols/RUNTIME.md)和 [验收清单](protocols/ACCEPTANCE.md)。外部工具与平台规则的核验出处统一放在 [官方参考资料](skills/REFERENCES.md)。
+
+## 9. 代码目录
+
+| 路径 | 职责 |
+| --- | --- |
+| `src/automatic_work/contracts.py`、`payloads.py` | 通用契约与12类交付物的顶层结构校验 |
+| `src/automatic_work/stages.py` | WF注册表、依赖图与返工影响范围 |
+| `src/automatic_work/ledger.py` | SQLite任务/租约/预算/制品登记/事务outbox |
+| `src/automatic_work/storage.py` | 本地内容寻址存储与完整性校验 |
+| `src/automatic_work/engine.py` | 冻结运行、阶段执行、依赖解锁、停止与归档入口 |
+| `src/automatic_work/adapters.py` | 业务适配接口、离线样例与未接入能力的阻塞实现 |
+| `src/automatic_work/api.py`、`cli.py` | HTTP和命令行适配层 |
+| `integrations/n8n/` | 手动离线探针和WF00—WF11子流程模板 |
+| `tests/`、`.github/workflows/ci.yml` | 契约/运行故障测试与CI |
+| `Dockerfile`、`compose*.yaml` | 单机部署配置，尚未在目标云主机验收 |
+
+L2继续决定业务要求，运行骨架只实现其中的基础设施子集。具体未实现项和上线边界见实施说明。

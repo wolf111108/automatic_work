@@ -37,7 +37,11 @@ def create_app(data_dir: Path | None = None, api_token: str | None = None) -> Fa
     def health():
         with engine.ledger.connect() as db:
             db.execute("SELECT 1").fetchone()
-        return {"status": "ok", "environment": "fixture", "external_side_effects": False}
+        return {
+            "status": "ok",
+            "environment": engine.config.environment,
+            "external_side_effects": engine.config.is_draft,
+        }
 
     @app.get("/stages", dependencies=auth)
     def stages():
@@ -77,6 +81,14 @@ def create_app(data_dir: Path | None = None, api_token: str | None = None) -> Fa
     @app.get("/recovery/expired-leases", dependencies=auth)
     def expired():
         return {"next_action": "reconcile", "tasks": engine.ledger.expired_leases()}
+
+    @app.get("/reconcile", dependencies=auth)
+    def reconcile():
+        return engine.ledger.reconcile_report()
+
+    @app.get("/provider-calls", dependencies=auth)
+    def provider_calls(run_id: str | None = None):
+        return engine.ledger.provider_calls(run_id)
 
     @app.get("/events", dependencies=auth)
     def events():

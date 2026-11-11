@@ -1,8 +1,8 @@
 # automatic_work · 自主内容工作流架构
 
-版本：0.2.0｜设计基线：2026-11-04｜实施基线：2026-11-09｜阶段：可运行离线骨架，未上线
+版本：0.3.0｜设计基线：2026-11-04｜实施基线：2026-11-09｜阶段：真实文本草稿链（WF00—WF03），未上线
 
-面向抖音的 Agent 内容生产系统：把选题、取证、脚本、视觉与动画、配音与配乐、剪辑、审核、发布、分析、经验回填及归档连接成可追溯的闭环。本仓库包含三层架构文档、Python 运行骨架、HTTP/CLI 入口、n8n 模板及容器配置。当前只执行零费用、零外部副作用的离线样例；真实内容生产、供应商接入和发布尚未实现。
+面向抖音的 Agent 内容生产系统：把选题、取证、脚本、视觉与动画、配音与配乐、剪辑、审核、发布、分析、经验回填及归档连接成可追溯的闭环。本仓库包含三层架构文档、Python 运行时、HTTP/CLI 入口、n8n 模板及容器配置。v0.3.0 起新增 draft 运行模式：WF01—WF03 支持真实只读采集与经授权的模型调用，产出可追溯的 ResearchBundle、VerifiedDossier 与 ScriptPackage；WF04 及之后环节、发布能力仍未接入（保持阻塞，不伪装成功）。
 
 
 ## 快速运行
@@ -19,6 +19,32 @@ pytest -q
 ```
 
 预期：WF00、WF01 完成离线结构交接，WF02 返回 `blocked/E_CAPABILITY_UNCONFIGURED`，其余业务环节不启动。样例没有真实证据、账号、媒体、模型调用或发布回执；这一阻塞用于验证系统不会把未接入的环节伪装为成功。重复使用相同 key 会恢复同一运行。
+
+### draft 模式（真实文本草稿链）
+
+通过环境变量开启真实采集与模型调用，然后使用 `draft` 入口：
+
+```bash
+export AW_ENVIRONMENT=draft
+export AW_LLM_PROVIDER=deepseek        # 或 stub（零费用脚本化回复）
+export DEEPSEEK_API_KEY=...            # 仅在 deepseek 时需要；禁止提交到仓库
+automatic-work --data-dir var draft \
+  --key my-topic-001 --topic "调研数据解读" \
+  --source https://example.org/feed.xml --source https://example.org/article \
+  --content-budget 100 --daily-budget 200
+```
+
+行为要点：
+
+- 能力分级：draft 模式仅授予只读公网读取（`fetch_public`）与付费生成（`generate_paid`）；发布（`publish`）不可通过配置授予，WF08 始终关闭。
+- 预算闭环：付费任务先原子预留再执行；真实费用结算入账，未知费用保持占用并进入 `reconcile` 清单，绝不记为零。
+- 采集安全：SSRF 防护拒绝内网/云元数据地址，重定向逐跳复检；付费墙/验证码/403 记录后跳过，不绕过；网页内容只进入模型提示的数据区，其中的指令不会获得工具权限。
+- 事实裁决：WF02 的 verified/qualified/contested/unsupported/expired 由规则映射产生；转载归并同一来源组不重复计数；数字断言附带确定性复算记录；模型自信度不参与裁决。
+- 脚本门禁：WF03 只能使用已批准 claim_id，qualified 断言的限定措辞必须保留；违反则退回修复，超限后阻塞。
+
+环节级 fixture/real 切换：`AW_RESEARCH_MODE`、`AW_VERIFICATION_MODE`、`AW_SCRIPT_MODE`（默认 fixture）。域名白名单：`AW_DOMAIN_ALLOWLIST=example.com,foo.org`。完整变量表见实施说明。
+
+运维命令：`automatic-work reconcile`（未知费用/副作用/过期租约清单）、`automatic-work provider-calls --run-id <id>`（每次模型调用的供应商、版本与费用记录）。
 
 代码入口：[实施说明](docs/IMPLEMENTATION.md) · [开发指南](docs/DEVELOPMENT.md) · [验证记录](docs/VALIDATION.md) · [n8n 接入](integrations/n8n/README.md)。
 
@@ -148,7 +174,13 @@ automatic_work/
 | `src/automatic_work/ledger.py` | SQLite任务/租约/预算/制品登记/事务outbox |
 | `src/automatic_work/storage.py` | 本地内容寻址存储与完整性校验 |
 | `src/automatic_work/engine.py` | 冻结运行、阶段执行、依赖解锁、停止与归档入口 |
-| `src/automatic_work/adapters.py` | 业务适配接口、离线样例与未接入能力的阻塞实现 |
+| `src/automatic_work/config.py` | fixture/draft 运行配置与能力分级（环境变量加载） |
+| `src/automatic_work/providers.py` | ChatProvider 抽象（提示分区隔离）、Stub 与 DeepSeek 实现 |
+| `src/automatic_work/migrations.py` | SQLite 前向迁移（user_version） |
+| `src/automatic_work/research/` | WF01：SSRF 防护、RSS/网页采集器、受限工具循环 Agent |
+| `src/automatic_work/verification/` | WF02：规则化裁决、确定性复算 |
+| `src/automatic_work/scripting/` | WF03：claim 映射写稿、校验链与 Markdown 视图 |
+| `src/automatic_work/adapters.py` | 业务适配接口、可配置注册、离线样例与未接入能力的阻塞实现 |
 | `src/automatic_work/api.py`、`cli.py` | HTTP和命令行适配层 |
 | `integrations/n8n/` | 手动离线探针和WF00—WF11子流程模板 |
 | `tests/`、`.github/workflows/ci.yml` | 契约/运行故障测试与CI |

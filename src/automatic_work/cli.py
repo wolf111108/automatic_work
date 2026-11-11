@@ -11,7 +11,7 @@ from .payloads import PAYLOAD_MODELS
 
 
 def main():
-    parser = argparse.ArgumentParser(description="automatic_work offline skeleton")
+    parser = argparse.ArgumentParser(description="automatic_work draft pipeline")
     parser.add_argument("--data-dir", type=Path, default=Path(os.environ.get("AW_DATA_DIR", "var")))
     sub = parser.add_subparsers(dest="command", required=True)
     demo = sub.add_parser(
@@ -19,11 +19,24 @@ def main():
     )
     demo.add_argument("--key", default=None)
     demo.add_argument("--objective", default="验证离线工作流骨架")
+    draft = sub.add_parser(
+        "draft", help="Run the real text draft chain WF00-WF03 (topic + sources)"
+    )
+    draft.add_argument("--key", required=True)
+    draft.add_argument("--topic", required=True)
+    draft.add_argument("--source", action="append", default=[], help="RSS or page URL (repeatable)")
+    draft.add_argument("--objective", default=None)
+    draft.add_argument("--content-budget", type=int, default=100, help="CNY minor units")
+    draft.add_argument("--daily-budget", type=int, default=200, help="CNY minor units")
+    draft.add_argument("--deadline-minutes", type=int, default=30)
     for action in ("status", "advance", "stop", "archive"):
         cmd = sub.add_parser(action)
         cmd.add_argument("run_id")
     sub.add_parser("init")
     sub.add_parser("recovery")
+    sub.add_parser("reconcile", help="List unknown costs, effects and expired leases")
+    calls = sub.add_parser("provider-calls", help="List recorded billable model calls")
+    calls.add_argument("--run-id", default=None)
     schemas = sub.add_parser("schemas")
     schemas.add_argument("--output", type=Path, default=Path("schemas"))
     serve = sub.add_parser("serve")
@@ -47,12 +60,29 @@ def main():
             )
         print(f"Exported {3 + len(PAYLOAD_MODELS)} schemas to {args.output}")
         return
-    engine = Engine(args.data_dir)
+    from .config import from_env
+
+    config = from_env()
+    if args.command == "draft":
+        engine = Engine(args.data_dir, config=config)
+    else:
+        engine = Engine(args.data_dir)
     try:
         if args.command == "demo":
             result = engine.demo(
                 RunInput(schedule_key=args.key or str(uuid4()), objective=args.objective)
             )
+        elif args.command == "draft":
+            spec = RunInput(
+                schedule_key=args.key,
+                objective=args.objective or f"为主题「{args.topic}」制作短视频草稿",
+                deadline_minutes=args.deadline_minutes,
+                topic=args.topic,
+                sources=args.source,
+                content_budget_minor=args.content_budget,
+                daily_budget_minor=args.daily_budget,
+            )
+            result = engine.draft(spec)
         elif args.command == "init":
             result = {"status": "initialized", "data_dir": str(args.data_dir.resolve())}
         elif args.command == "status":
@@ -64,6 +94,10 @@ def main():
             result = engine.ledger.snapshot(args.run_id)
         elif args.command == "archive":
             result = engine.execute(engine.request_archive(args.run_id)).model_dump(mode="json")
+        elif args.command == "reconcile":
+            result = engine.ledger.reconcile_report()
+        elif args.command == "provider-calls":
+            result = engine.ledger.provider_calls(args.run_id)
         else:
             result = {"tasks": engine.ledger.expired_leases(), "next_action": "reconcile"}
         print(json.dumps(result, ensure_ascii=False, indent=2))

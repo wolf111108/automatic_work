@@ -209,3 +209,4 @@ def build_adapters(config, provider=None) -> dict[str, StageAdapter]:
         except ImportError:
             pass
     return adapters
+    return adapters

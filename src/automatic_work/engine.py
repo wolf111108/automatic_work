@@ -383,6 +383,36 @@ class Engine:
                 return snapshot
         return snapshot
 
+    def draft(self, spec: RunInput):
+        """Create a draft run and advance WF00-WF03 to a terminal-ish state.
+
+        Stops as soon as no task is ready (blocked/waiting downstream tasks stay
+        put) and returns the snapshot plus a per-stage summary for operators.
+        """
+        run_id = self.create_run(spec)
+        for _ in range(len(STAGES)):
+            snapshot = self.advance(run_id)
+            if not any(t["state"] == "ready" for t in snapshot["tasks"]):
+                break
+        summary = []
+        for task in snapshot["tasks"]:
+            result = task.get("result") or {}
+            error = (result.get("error") or {}).get("code")
+            summary.append(
+                {
+                    "stage_id": task["stage_id"],
+                    "state": task["state"],
+                    "error": error,
+                    "artifact": bool(result.get("output_refs")),
+                }
+            )
+        return {
+            "run_id": run_id,
+            "status": snapshot["status"],
+            "stages": summary,
+            "provider_calls": self.ledger.provider_calls(run_id),
+        }
+
     def request_archive(self, run_id: str):
         # Operator/event-triggered and idempotent; archive events never trigger themselves.
         with self.ledger.transaction() as db:

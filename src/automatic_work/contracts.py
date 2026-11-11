@@ -97,7 +97,7 @@ class CheckResult(Contract):
 
 
 class ArtifactEnvelope(Contract):
-    schema_version: SchemaVersion = "1.0.0"
+    schema_version: SchemaVersion = "1.1.0"
     artifact_type: str
     artifact_id: Identifier
     revision: PositiveInt
@@ -125,6 +125,23 @@ class ArtifactEnvelope(Contract):
         if STAGES[self.stage_id].artifact_type != self.artifact_type:
             raise ValueError("artifact_type does not belong to stage_id")
         PAYLOAD_MODELS[self.artifact_type].model_validate(self.payload)
+        expected_refs = {
+            "brief_ref": "RunBrief",
+            "research_ref": "ResearchBundle",
+            "dossier_ref": "VerifiedDossier",
+            "script_ref": "ScriptPackage",
+            "visual_ref": "VisualBundle",
+            "audio_ref": "AudioBundle",
+            "render_ref": "RenderPackage",
+            "release_ref": "ReleaseDecision",
+        }
+        for field, kind in expected_refs.items():
+            if field in self.payload and self.payload[field].get("artifact_type") != kind:
+                raise ValueError(f"{field} must reference {kind}")
+            if field in self.payload:
+                ref = ArtifactRef.model_validate(self.payload[field])
+                if ref not in self.input_refs:
+                    raise ValueError(f"{field} must be an exact registered input reference")
         return self
 
 
@@ -222,6 +239,7 @@ class SourceRecord(Contract):
     event_at: Timestamp | None
     origin_group_id: str
     snapshot_ref: BlobRef | None
+    extracted_text_ref: BlobRef | None = None
     snapshot_limit_reason: str | None
     locator: str
     excerpt: str

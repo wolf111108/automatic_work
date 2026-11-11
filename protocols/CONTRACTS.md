@@ -2,7 +2,7 @@
 
 > 实施状态：本文保留0.1.0设计基线；2026-11-09新增离线骨架。已实现范围与实际测试见 [实施说明](../docs/IMPLEMENTATION.md) 和 [验证记录](../docs/VALIDATION.md)，不代表本规范全部完成。
 
-协议版本：1.0.0｜文档基线：0.1.0｜适用：所有 WF 和 SKILL
+协议版本：1.1.0｜文档基线：0.1.0｜适用：所有 WF 和 SKILL
 
 这是字段级设计规范，当前不提供 JSON Schema 或程序实现。实现阶段必须据此编写验证器及契约测试。字段表未标“可空/可选”即必填；示例 ID 均为虚构。
 
@@ -93,3 +93,11 @@
 先写任务临时前缀 → 校验结构与哈希 → 发布不可变对象 → 在任务账本事务中注册制品和阶段结果 → 写出待发送事件 → 分发消费者。账本失败时对象为未引用孤儿，延后清理；对象上传失败时禁止成功事件。重复事件按 event_id 去重，任务领取依赖账本状态，不能仅靠消息“只发一次”。
 
 事件记录 `event_id`、`event_type`、`task_id`、`run_id`、`artifact_refs`、`occurred_at`、`producer`、`schema_version`。本规范可由单机数据库加轮询实现，不要求立即引入消息中间件。
+
+## 1.1.0 实现扩展
+
+v0.3.1 新产生的 ArtifactEnvelope 使用1.1.0，读取兼容1.x旧制品，但新增业务执行仍需有效证据。SourceRecord增加可选 `extracted_text_ref: BlobRef|null`，指向实际用于定位的 UTF-8 正文；真实核验要求该字段存在且 SHA-256 与 content_digest 一致。原始snapshot_ref保留，不能以模型复述替代原文。
+
+WF01 `claims_to_check[].evidence` 保存 source_id 与完整quote；WF02输出证据记录增加 text_ref、start/end字符偏移与locator。引用必须按制品类型唯一选择，payload引用须与信封input_refs精确一致。计算记录使用真实BlobRef；不能写入未保存的虚构计算引用。
+
+当前严格摘录生产配置是实现能力子集，不降低P01/P02等政策门槛。任意语义改写仍需要额外审核。

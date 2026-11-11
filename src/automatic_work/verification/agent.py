@@ -1,422 +1,301 @@
-"""WF02 Verification Agent: evidence-driven claim adjudication.
+"""WF02 strict evidence-bound draft verification.
 
-The verdict is a rule mapping, not a model opinion. Support is counted across
-independent origin groups only (syndicated reposts never count twice); numeric
-claims require a deterministic re-computation record; contradictions force
-contested; stale evidence past the P01 recheck window expires. A model may
-assist claim splitting and record organization, but no verdict is ever derived
-from model confidence. Missing evidence on core claims blocks the run instead
-of producing a softer conclusion.
+Whole-sentence source quotations, operator-registered provenance, explicit
+single-source exceptions, bounded arithmetic, and all-core-claims gating.
+No source-count-only verdict, model-confidence verdict, or invented reference.
+This deliberately does not certify an arbitrary paraphrase or discover every
+unseen counterexample; unsupported semantics remain blocked for review.
 """
 
-import json
-from datetime import timedelta
+import re
+from datetime import datetime, timedelta
+from decimal import Decimal
 
 from ..adapters import StageOutput
 from ..contracts import CheckResult, StageError, utcnow
-from ..providers import ChatRequest, ProviderCallError
-from .calc import CalculationLedger, percentage
+from ..errors import WorkflowError
+from ..evidence import located_quote, policy_for, reference_for
+from ..storage import canonical_bytes
+from .calc import CalculationLedger
 
-# POLICIES P01 recheck windows by claim kind / time sensitivity (hours).
-RECHECK_WINDOWS_HOURS = {
-    "default": 24 * 30,  # stable knowledge: 30 days
-    "fast_news": 6,
-    "prices_permissions": 24,
-}
+RECHECK_WINDOWS_HOURS = {"default": 720, "fast_news": 6, "prices_permissions": 24}
+NUMBER = r"\d+(?:\.\d+)?"
+RATIO_PATTERNS = [
+    rf"(?P<part>{NUMBER})\s+(?:out of|of)\s+(?P<whole>{NUMBER}).*?(?P<value>{NUMBER})\s*(?:percent|%)",
+    rf"(?P<whole>{NUMBER})\s*(?:个样本|个|名|项|样本|人)?中\s*(?P<part>{NUMBER}).*?(?P<value>{NUMBER})\s*%",
+    rf"(?P<part>{NUMBER})\s*/\s*(?P<whole>{NUMBER})\s*=\s*(?P<value>{NUMBER})\s*%",
+]
 
-QUALIFIED_SINGLE_SOURCE_KINDS = {"official-announcement", "primary-measurement"}
+
+def _time(value):
+    try:
+        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            return None
+        return ts
+    except (ValueError, TypeError):
+        return None
 
 
 class VerificationAdapter:
     def __init__(self, provider=None, config=None):
-        self.provider = provider
-        self.config = config
+        self.provider, self.config = provider, config
 
     def execute(self, request, inputs, store, config):
-        research = inputs.get("WF01")
-        if research is None:
-            return StageOutput(
-                error=StageError(
-                    code="E_DEPENDENCIES",
-                    category="contract",
-                    retryable=False,
-                    message="Verification requires the WF01 ResearchBundle",
-                )
+        if "WF01" not in inputs or "WF00" not in inputs:
+            return self._blocked("E_DEPENDENCIES", "Verification requires research and brief")
+        research_ref = reference_for(request, "ResearchBundle")
+        brief_ref = reference_for(request, "RunBrief")
+        bundle = inputs["WF01"].payload
+        if bundle["brief_ref"] != brief_ref:
+            return self._blocked("E_REF_MISMATCH", "Research refers to another brief")
+        sources = {s["source_id"]: s for s in bundle.get("sources", [])}
+        claims_in = bundle.get("claims_to_check", [])
+        ids = [c.get("claim_id") for c in claims_in]
+        if not claims_in or not all(ids) or len(set(ids)) != len(ids):
+            return self._blocked(
+                "E_CORE_CLAIM_UNRESOLVED", "Claims must be nonempty and uniquely identified"
             )
-        bundle = research.payload
-        sources = {s["source_id"]: s for s in bundle["sources"]}
-        claims_in = bundle.get("claims_to_check") or []
-        generations = []
-        calc = CalculationLedger(store)
-
-        # 1. optional model-assisted splitting of compound claims (record keeping
-        #    only; split text must still be located in source excerpts)
-        claims_in, split_generations = self._maybe_split(claims_in, request)
-        generations.extend(split_generations)
-
-        claims_out = []
-        approved, excluded = [], []
-        review_checks = []
+        claims, approved, excluded = [], [], []
         for claim in claims_in:
-            claim_id = claim["claim_id"]
-            support_ids = [sid for sid in claim.get("source_ids", []) if sid in sources]
-            # independent support = distinct origin groups among supporting sources
-            origin_groups = sorted({sources[sid]["origin_group_id"] for sid in support_ids})
-            contradict_ids = self._contradicting_sources(claim, sources)
-            contradict_groups = sorted({sources[sid]["origin_group_id"] for sid in contradict_ids})
-            calculation = None
-            if claim.get("kind") == "numeric":
-                calculation = self._numeric_check(claim, sources, support_ids, calc)
-                if calculation is None:
-                    review_checks.append(
-                        self._check(
-                            f"numeric_recompute:{claim_id}",
-                            "unknown",
-                            "numeric claim lacks a re-computable calculation record",
-                        )
-                    )
-
-            status, reason, allowed_wording, qualifiers, usage = self._verdict(
-                claim,
-                support_ids,
-                origin_groups,
-                contradict_groups,
-                calculation,
-                sources,
+            entry = self._adjudicate(claim, sources, store)
+            claims.append(entry)
+            (approved if entry["status"] in ("verified", "qualified") else excluded).append(
+                entry["claim_id"]
             )
-            entry = {
-                "claim_id": claim_id,
-                "parent_claim_id": claim.get("parent_claim_id"),
-                "statement": claim["text"],
-                "kind": claim["kind"],
-                "status": status,
-                "support_source_ids": support_ids,
-                "contradict_source_ids": contradict_ids,
-                "origin_groups": origin_groups,
-                "verdict_reason": reason,
-                "allowed_wording": allowed_wording,
-                "mandatory_qualifiers": qualifiers,
-                "usage": usage,
-                "calculation_ref": calculation,
-                "checked_at": utcnow().isoformat(),
-                "valid_until": (
-                    utcnow() + timedelta(hours=self._recheck_window(claim))
-                ).isoformat(),
-                "reviewer": "rule-based-verifier-0.3.0",
-                "single_source_exception": self._single_source_exception(
-                    claim, sources, support_ids, status
+        core = [c["claim_id"] for c in claims_in if c.get("importance") == "core"]
+        unresolved = [cid for cid in core if cid not in approved]
+        if not core or unresolved:
+            report = store.blob(canonical_bytes({"claims": claims, "unresolved_core": unresolved}))
+            out = self._blocked(
+                "E_CORE_CLAIM_UNRESOLVED", "Every core claim must have admissible evidence"
+            )
+            out.error.evidence_ref = report
+            return out
+        used = [c for c in claims if c["claim_id"] in approved]
+        checks = [
+            self._check("core_claims_resolved", "pass", "all core claims admitted"),
+            self._check(
+                "evidence_bound", "pass", "whole-sentence quotations and registered provenance"
+            ),
+        ]
+        return StageOutput(
+            payload={
+                "research_ref": research_ref,
+                "brief_ref": brief_ref,
+                "claims": claims,
+                "sources": list(sources.values()),
+                "approved_claim_ids": approved,
+                "excluded_claim_ids": excluded,
+                "central_thesis": "；".join(
+                    c["allowed_wording"] for c in used if c["claim_id"] in core
                 ),
-            }
-            claims_out.append(entry)
-            if status in ("verified", "qualified"):
-                approved.append(claim_id)
-            else:
-                excluded.append(claim_id)
-
-        # core claim resolution gate (T05)
-        core_ids = [c["claim_id"] for c in claims_in if c.get("importance") == "core"]
-        unresolved_core = [cid for cid in core_ids if cid not in approved]
-        if unresolved_core and not approved:
-            return StageOutput(
-                error=StageError(
-                    code="E_CORE_CLAIM_UNRESOLVED",
-                    category="contract",
-                    retryable=False,
-                    message=(
-                        "No core claim has approved evidence; select another "
-                        "candidate or collect more independent sources"
-                    ),
-                ),
-                checks=review_checks
-                + [
-                    self._check(
-                        "core_claims_resolved",
-                        "fail",
-                        f"unresolved core claims: {', '.join(unresolved_core)}",
-                    )
+                "risk_level": "elevated"
+                if any(c["status"] == "qualified" for c in used)
+                else "low",
+                "valid_until": min(c["valid_until"] for c in used),
+                "recheck_triggers": [
+                    "source_retraction",
+                    "contradicting_evidence",
+                    "recheck_window_elapsed",
                 ],
-                generations=generations,
-            )
-
-        central_thesis = self._central_thesis(claims_out, approved)
-        if not central_thesis:
-            return StageOutput(
-                error=StageError(
-                    code="E_CORE_CLAIM_UNRESOLVED",
-                    category="contract",
-                    retryable=False,
-                    message="Approved claims cannot support a central thesis",
-                ),
-                generations=generations,
-            )
-        risk = (
-            "elevated"
-            if any(c["status"] == "qualified" for c in claims_out if c["claim_id"] in approved)
-            else "low"
-        )
-        if any(c["status"] == "contested" for c in claims_out):
-            risk = "high"
-        payload = {
-            "research_ref": self._ref(bundle, request, "WF01"),
-            "brief_ref": self._ref(bundle, request, "WF00"),
-            "claims": claims_out,
-            "sources": list(sources.values()),
-            "approved_claim_ids": approved,
-            "excluded_claim_ids": excluded,
-            "central_thesis": central_thesis,
-            "risk_level": risk,
-            "valid_until": (
-                utcnow() + timedelta(hours=RECHECK_WINDOWS_HOURS["default"])
-            ).isoformat(),
-            "recheck_triggers": [
-                "source_retraction",
-                "contradicting_evidence",
-                "recheck_window_elapsed",
-            ],
-            "review_checks": review_checks
-            or [self._check("claims_adjudicated", "pass", "rule mapping applied")],
-        }
-        return StageOutput(payload=payload, generations=generations)
-
-    # -- verdict mapping ------------------------------------------------------
-
-    def _verdict(self, claim, support_ids, origin_groups, contradict_groups, calculation, sources):
-        kind = claim.get("kind")
-        if contradict_groups:
-            return (
-                "contested",
-                "independent contradicting evidence present",
-                None,
-                ["according to conflicting reports"],
-                "attribute",
-            )
-        if not support_ids:
-            return (
-                "unsupported",
-                "no accessible source supports the statement",
-                None,
-                [],
-                "omit",
-            )
-        # expiry: evidence older than the recheck window cannot approve
-        if self._expired(claim, sources, support_ids):
-            return (
-                "expired",
-                "supporting evidence is older than the recheck window",
-                None,
-                [],
-                "omit",
-            )
-        independent = len(set(origin_groups))
-        if kind == "numeric" and calculation is None:
-            # a numeric claim without a re-computation record can at best be
-            # attributed to its single source, never asserted
-            return (
-                "qualified",
-                "numeric claim lacks deterministic re-computation; attribute only",
-                f"according to {sources[support_ids[0]]['publisher']}, {claim['text']}",
-                ["据单一来源，未经独立复算"],
-                "attribute",
-            )
-        if independent >= 2:
-            return (
-                "verified",
-                f"supported by {independent} independent origin groups",
-                None,
-                [],
-                "assert",
-            )
-        # single origin group: qualified with attribution + mandatory qualifiers
-        publisher = sources[support_ids[0]]["publisher"]
-        return (
-            "qualified",
-            "single independent origin group; qualified with attribution",
-            f"据{publisher}报道，{claim['text']}",
-            ["单一来源", "截至发稿"],
-            "attribute",
+                "review_checks": checks,
+            },
+            checks=checks,
         )
 
-    def _expired(self, claim, sources, support_ids) -> bool:
-        window = timedelta(hours=self._recheck_window(claim))
+    def _adjudicate(self, claim, sources, store):
         now = utcnow()
-        for sid in support_ids:
-            published = sources[sid].get("published_at")
-            if not published:
-                continue
-            try:
-                from datetime import datetime
+        statement = claim.get("text", "")
+        kind = claim.get("kind", "background")
+        status, reason = "unsupported", "No valid evidence mapping"
+        evidence, contradict, policies = [], [], []
+        links = claim.get("evidence", [])
+        try:
+            for link in links:
+                source = sources.get(link.get("source_id"))
+                if source is None:
+                    continue
+                bound = located_quote(statement, link, source, store)
+                if bound:
+                    evidence.append(bound)
+                    policies.append(policy_for(self.config, source["canonical_url"]))
+            # An explicit contradiction link is a reason to stop; it never proves a claim.
+            for link in claim.get("contradictions", []):
+                source = sources.get(link.get("source_id"))
+                if source and located_quote(link.get("quote", ""), link, source, store):
+                    contradict.append(source["source_id"])
+        except (WorkflowError, ValueError, TypeError):
+            evidence = []
+        support = sorted({e["source_id"] for e in evidence})
+        groups = sorted({p["origin_group_id"] for p in policies if p.get("origin_group_id")})
+        primary = [p for p in policies if p.get("source_type") in ("primary", "research")]
+        timestamps = [_time(sources[sid].get("retrieved_at")) for sid in support]
+        window = timedelta(hours=self._recheck_window(claim))
+        until = now + window
+        if timestamps and all(t is not None for t in timestamps):
+            until = min(t + window for t in timestamps)
+        calculation = None
+        numeric_ok, raw_number = True, False
+        if (kind == "numeric" or re.search(r"\d", statement)) and evidence:
+            numeric_ok, raw_number, calculation = self._numeric_check(claim, evidence, store)
+        valid_links = (
+            bool(evidence)
+            and len(evidence) == len(links)
+            and set(claim.get("source_ids", [])) == set(support)
+        )
+        exception = None
+        if contradict:
+            status, reason = "contested", "Located contradictory evidence requires review"
+        elif not valid_links:
+            status, reason = "unsupported", "Evidence is absent, clipped, unrelated or unlocated"
+        elif not timestamps or any(t is None or t > now + timedelta(minutes=5) for t in timestamps):
+            status, reason = "unsupported", "Evidence check time is unknown or invalid"
+        elif until <= now:
+            status, reason = "expired", "Evidence must be checked again"
+        elif not numeric_ok:
+            status, reason = (
+                "contested",
+                "Stated number disagrees with its operands or lacks required context",
+            )
+        elif (
+            len(groups) >= 2
+            and primary
+            and len(policies) == len(evidence)
+            and all(policies)
+            and not raw_number
+        ):
+            status, reason = (
+                "verified",
+                "Matching located quotations with registered independent provenance",
+            )
+        else:
+            for sid, policy in zip([e["source_id"] for e in evidence], policies):
+                basis = policy.get("single_source_basis")
+                allowed = policy.get("single_source_kinds", [])
+                suitable = (
+                    basis == "official-announcement" and kind in ("event", "attribution")
+                ) or (basis == "primary-measurement" and kind == "numeric")
+                if (
+                    suitable
+                    and kind in allowed
+                    and policy.get("source_type") == "primary"
+                    and policy.get("scope")
+                ):
+                    exception = {
+                        "basis": basis,
+                        "scope_limit": policy["scope"],
+                        "required_attribution": sources[sid]["publisher"],
+                    }
+                    status, reason = (
+                        "qualified",
+                        "Registered single-source exception; attribution only",
+                    )
+                    break
+            else:
+                status, reason = (
+                    "unsupported",
+                    "No admissible primary/independent evidence or registered exception",
+                )
+        qualifiers = ["单一来源", "仅转述原始记录"] if status == "qualified" else []
+        wording = statement if status == "verified" else None
+        if status == "qualified":
+            wording = (
+                f"据{exception['required_attribution']}，{statement}（单一来源，仅转述原始记录）"
+            )
+        return {
+            "claim_id": claim["claim_id"],
+            "parent_claim_id": claim.get("parent_claim_id"),
+            "statement": statement,
+            "kind": kind,
+            "importance": claim.get("importance", "supporting"),
+            "status": status,
+            "support_source_ids": support,
+            "contradict_source_ids": contradict,
+            "origin_groups": groups,
+            "verdict_reason": reason,
+            "allowed_wording": wording,
+            "mandatory_qualifiers": qualifiers,
+            "usage": "assert"
+            if status == "verified"
+            else "attribute"
+            if status == "qualified"
+            else "omit",
+            "calculation_ref": calculation,
+            "checked_at": now.isoformat(),
+            "valid_until": until.isoformat(),
+            "reviewer": "evidence-bound-verifier-0.3.1",
+            "single_source_exception": exception,
+            "evidence": evidence,
+        }
 
-                ts = datetime.fromisoformat(str(published).replace("Z", "+00:00"))
-            except ValueError:
+    def _numeric_check(self, claim, evidence, store):
+        text = claim["text"]
+        for pattern in RATIO_PATTERNS:
+            match = re.search(pattern, text, flags=re.I)
+            if not match:
                 continue
-            if now - ts > window:
-                return True
-        return False
+            part, whole, expected = (Decimal(match[k]) for k in ("part", "whole", "value"))
+            if whole <= 0 or part < 0 or part > whole:
+                return False, False, None
+            actual = part / whole * 100
+            # Tolerance is determined by the displayed precision, not an arbitrary loose epsilon.
+            tolerance = Decimal("0.5") * Decimal(10) ** expected.as_tuple().exponent
+            record = CalculationLedger(store).register(
+                claim["claim_id"],
+                {"part": str(part), "whole": str(whole)},
+                "percent",
+                "part / whole * 100",
+                f"{part} / {whole} * 100",
+                claimed_value=str(expected),
+                matches=abs(actual - expected) <= tolerance,
+                source_evidence=evidence,
+                context=claim.get("context", ""),
+            )
+            return abs(actual - expected) <= tolerance, False, record
+        # A copied number is a source observation, not an independent recomputation.
+        numbers = re.findall(NUMBER, text)
+        if not numbers or not str(claim.get("context", "")).strip():
+            return False, True, None
+        ref = store.blob(
+            canonical_bytes(
+                {
+                    "claim_id": claim["claim_id"],
+                    "mode": "reported_number",
+                    "values": numbers,
+                    "unit_and_time_context": claim["context"],
+                    "statement": text,
+                    "source_evidence": evidence,
+                    "independent_recalculation": False,
+                }
+            )
+        )
+        return True, True, ref.model_dump(mode="json")
 
-    def _recheck_window(self, claim) -> int:
-        sensitivity = str(claim.get("time_sensitivity", "medium")).lower()
-        kind = str(claim.get("kind", "")).lower()
-        if sensitivity == "high" or kind == "event":
+    def _recheck_window(self, claim):
+        if claim.get("time_sensitivity") == "high" or claim.get("kind") == "event":
             return RECHECK_WINDOWS_HOURS["fast_news"]
-        if kind in ("numeric",) and sensitivity == "low":
-            return RECHECK_WINDOWS_HOURS["default"]
-        if kind in ("capability", "attribution"):
+        if claim.get("kind") in ("capability", "attribution"):
             return RECHECK_WINDOWS_HOURS["prices_permissions"]
         return RECHECK_WINDOWS_HOURS["default"]
 
-    def _contradicting_sources(self, claim, sources) -> list[str]:
-        """Sources whose excerpt negates the claim text via explicit negation cues."""
-        text = claim.get("text", "")
-        contradict = []
-        for sid, source in sources.items():
-            excerpt = source.get("excerpt", "")
-            for cue in ("并非", "不是", "否认", "撤回", "更正为", "contradicts", "retracted"):
-                if cue in excerpt and self._shares_subject(text, excerpt):
-                    contradict.append(sid)
-                    break
-        return sorted(set(contradict))
-
-    def _shares_subject(self, claim_text: str, excerpt: str) -> bool:
-        # conservative overlap heuristic: a contradicting excerpt must share
-        # at least one 4+ char substring with the claim
-        for i in range(len(claim_text) - 3):
-            if claim_text[i : i + 4] in excerpt:
-                return True
-        return False
-
-    def _numeric_check(self, claim, sources, support_ids, calc):
-        """Try a deterministic percentage re-computation from excerpt numbers."""
-        import re
-
-        text = claim.get("text", "")
-        numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", text)]
-        if len(numbers) >= 2 and ("percent" in text.lower() or "%" in text or "百分" in text):
-            part, whole = numbers[0], numbers[1] if len(numbers) >= 2 else None
-            if whole:
-                result = percentage(part, whole)
-                if result is not None:
-                    return calc.register(
-                        claim["claim_id"],
-                        {"part": part, "whole": whole},
-                        "percent",
-                        "part / whole * 100",
-                        f"{part} / {whole} * 100",
-                    )
-        if numbers:
-            # plain arithmetic identity check on the stated numbers
-            joined = " + ".join(str(n) for n in numbers)
-            return calc.register(
-                claim["claim_id"],
-                {f"n{i + 1}": n for i, n in enumerate(numbers)},
-                "count",
-                "sum of stated numbers (consistency record)",
-                joined,
-            )
-        return None
-
-    def _single_source_exception(self, claim, sources, support_ids, status):
-        if status != "qualified" or not support_ids:
-            return None
-        publisher = sources[support_ids[0]]["publisher"]
-        return {
-            "basis": f"official announcement or primary record from {publisher}",
-            "scope_limit": "statement attributed verbatim to the single source",
-            "required_attribution": publisher,
-        }
-
-    def _central_thesis(self, claims_out, approved):
-        approved_claims = [c for c in claims_out if c["claim_id"] in approved]
-        if not approved_claims:
-            return None
-        statements = [c["statement"] for c in approved_claims[:3]]
-        return "；".join(statements)
-
-    # -- model-assisted splitting ---------------------------------------------
-
-    def _maybe_split(self, claims_in, request):
-        if self.provider is None or not claims_in:
-            return claims_in, []
-        generations = []
-        compound = [c for c in claims_in if self._is_compound(c["text"])]
-        if not compound:
-            return claims_in, []
-        chat = ChatRequest(
-            instructions=(
-                "Split each compound claim into independently verifiable "
-                'statements. Respond with JSON: {"splits":[{"parent":"<claim_id>",'
-                '"text":"..."}]}. Preserve original wording; do not add facts.'
-            ),
-            data=json.dumps(
-                [{"claim_id": c["claim_id"], "text": c["text"]} for c in compound],
-                ensure_ascii=False,
-            ),
-            request_key=f"{request.task_id}:split:1",
-        )
-        try:
-            response = self.provider.complete(chat)
-        except ProviderCallError:
-            return claims_in, generations
-        from ..research.agent import ResearchAdapter
-
-        research_adapter = ResearchAdapter.__new__(ResearchAdapter)
-        generations.append(research_adapter._generation(response, chat, request))
-        try:
-            splits = json.loads(response.content).get("splits", [])
-        except json.JSONDecodeError:
-            return claims_in, generations
-        result = list(claims_in)
-        for split in splits[:12]:
-            parent = split.get("parent")
-            text = str(split.get("text", ""))[:500]
-            if not parent or not text:
-                continue
-            parent_claim = next((c for c in result if c["claim_id"] == parent), None)
-            if parent_claim is None:
-                continue
-            new_id = f"{parent}-s{len([c for c in result if str(c.get('parent_claim_id')) == parent]) + 1}"
-            result.append(
-                {
-                    **parent_claim,
-                    "claim_id": new_id,
-                    "parent_claim_id": parent,
-                    "text": text,
-                }
-            )
-        return result, generations
-
-    def _is_compound(self, text: str) -> bool:
-        for connector in (
-            "因此",
-            "所以",
-            "导致",
-            "而且",
-            "并且",
-            "同时",
-            " because ",
-            " and ",
-            " which ",
-        ):
-            if connector in text:
-                return True
-        return False
-
-    # -- helpers ----------------------------------------------------------------
-
     def _ref(self, bundle, request, stage):
-        # the engine injected exact upstream refs into the request
-        for ref in getattr(request, "input_refs", []):
-            return ref.model_dump(mode="json")
-        return bundle.get("brief_ref")
+        return reference_for(request, {"WF00": "RunBrief", "WF01": "ResearchBundle"}[stage])
+
+    def _blocked(self, code, message):
+        return StageOutput(
+            error=StageError(code=code, category="contract", retryable=False, message=message)
+        )
 
     def _check(self, check_id, status, reason):
         return CheckResult(
             check_id=check_id,
             status=status,
-            severity="critical" if status == "fail" else "major",
+            severity="critical",
             evidence_refs=[],
             measured_value=None,
             expected_rule=check_id,
             reason=reason,
-            checker="verification-agent-0.3.0",
+            checker="verification-agent-0.3.1",
             checked_at=utcnow(),
         )

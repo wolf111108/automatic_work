@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from ..adapters import StageOutput
 from ..contracts import CheckResult, GenerationRecord, Money, StageError, utcnow
 from ..errors import WorkflowError
+from ..evidence import located_quote, policy_for, reference_for, sentences
 from ..providers import ChatRequest, ProviderCallError
 from ..storage import canonical_bytes
 from .fetchers import AccessRestricted, FetchClient, store_snapshot
@@ -30,9 +31,11 @@ You may answer with a JSON object of one of these shapes:
    source that is likely independent (different publisher) from what you have.
 2. {"action":"done","candidates":[{"title":"...","angle":"...","audience_value":"..."}],
    "claims":[{"text":"...","kind":"event|numeric|attribution|causal|capability|background",
-   "importance":"core|supporting","time_sensitivity":"high|medium|low","context":"..."}]}
-   Produce at most 3 candidates and at most 8 claims. Claims must be traceable to
-   the provided text; never invent facts or numbers. Titles are planning heuristics,
+   "importance":"core|supporting","time_sensitivity":"high|medium|low","context":"...",
+   "evidence":[{"source_id":"src-1","quote":"exact complete original sentence"}]}]}
+   Produce at most 3 candidates and at most 8 claims. Claims MUST copy a complete original sentence, preserving negations and
+   qualifiers, and attach exact evidence quotations with source IDs. Do not translate
+   or paraphrase in this strict draft profile. Never invent facts or numbers. Titles are planning heuristics,
    not truth assessments.
 Respond with JSON only."""
 
@@ -56,6 +59,7 @@ class ResearchAdapter:
                 )
             )
         started = time.monotonic()
+        self.client.begin_task(request)
         log = {
             "environment": "draft",
             "network_requests": 0,
@@ -103,19 +107,16 @@ class ResearchAdapter:
                     "selection_reason": "single candidate from operator-provided sources",
                 }
             ]
-        if not claims and topic:
-            claims = [
-                {
-                    "claim_id": "claim-1",
-                    "text": f"{topic}",
-                    "kind": "background",
-                    "source_ids": [sources[0]["source_id"]],
-                    "importance": "core",
-                    "time_sensitivity": "medium",
-                    "context": "topic framing from first accessible source",
-                }
-            ]
-        log["tool_calls"] = log["tool_calls"]
+        if not claims or not any(c.get("importance") == "core" for c in claims):
+            return StageOutput(
+                error=StageError(
+                    code="E_SOURCE_INSUFFICIENT",
+                    category="contract",
+                    retryable=False,
+                    message="No source-grounded core claim was extracted; topic text is not evidence",
+                ),
+                generations=generations,
+            )
         log["dedup"] = {g: len(records) for g, records in groups.items()}
         collection_ref = store.blob(canonical_bytes(log), "application/json")
         freshness = self._freshness(documents, sources)
@@ -128,7 +129,7 @@ class ResearchAdapter:
                     message="Research requires the RunBrief artifact reference",
                 )
             )
-        brief_ref = request.input_refs[0].model_dump(mode="json")
+        brief_ref = reference_for(request, "RunBrief")
         payload = {
             "brief_ref": brief_ref,
             "candidates": candidates,
@@ -144,6 +145,9 @@ class ResearchAdapter:
             generations=generations,
             checks=[
                 self._check("sources_accessible", "pass", f"{len(sources)} sources stored"),
+                self._check(
+                    "evidence_links", "pass", "explicit quotes located in source snapshots"
+                ),
                 self._check(
                     "origin_dedup",
                     "pass",
@@ -169,6 +173,7 @@ class ResearchAdapter:
                             document.published_at = entry.published_at
                     except (AccessRestricted, WorkflowError):
                         document = entry
+                        document.url = entry.feed_url or url
                     self._add_source(document, documents, sources, store, log, "feed")
             else:
                 document = self.client.fetch_document(url)
@@ -190,19 +195,25 @@ class ResearchAdapter:
         source_id = f"src-{len(sources) + 1}"
         # Dedup key: digest of the BODY text (title excluded, so retitled reposts
         # still cluster into one origin group). Identical body => same origin.
-        origin = f"origin-{self._body_digest(document.text)[:12]}"
+        policy = policy_for(self.config, document.url)
+        origin = policy.get("origin_group_id") or f"unregistered-{urlparse(document.url).netloc}"
         published_at = self._normalize_time(document.published_at)
         record = {
             "source_id": source_id,
             "canonical_url": document.url,
             "publisher": urlparse(document.url).netloc,
-            "source_type": "primary",
+            "source_type": policy.get("source_type", "report")
+            if not document.is_summary
+            else "report",
             "retrieved_at": document.fetched_at,
             "published_at": published_at,
             "event_at": None,
             "origin_group_id": origin,
             "snapshot_ref": blob.model_dump(mode="json"),
-            "snapshot_limit_reason": None,
+            "extracted_text_ref": store.blob(
+                document.text.encode("utf-8"), "text/plain"
+            ).model_dump(mode="json"),
+            "snapshot_limit_reason": "feed_summary_only" if document.is_summary else None,
             "locator": document.url,
             "excerpt": excerpt,
             "content_digest": document.content_digest,
@@ -211,7 +222,7 @@ class ResearchAdapter:
         }
         # same-body duplicates collapse into one origin-group record
         for existing in sources:
-            if existing["origin_group_id"] == origin:
+            if existing["content_digest"] == document.content_digest:
                 log.setdefault("duplicates_skipped", []).append(
                     {"url": document.url, "same_origin_as": existing["source_id"]}
                 )
@@ -250,6 +261,9 @@ class ResearchAdapter:
         max_calls = self.config.tool_max_calls
         spent = 0
         for _ in range(max_calls):
+            if self.client.requests + len(log["tool_calls"]) >= max_calls:
+                log["known_gaps"].append("combined fetch/model call limit reached")
+                break
             if time.monotonic() - started > self.config.tool_max_seconds:
                 log["known_gaps"].append("tool loop stopped: time limit")
                 break
@@ -257,7 +271,8 @@ class ResearchAdapter:
                 log["known_gaps"].append("tool loop stopped: cost limit")
                 break
             digest_text = "\n\n".join(
-                f"[src-{i + 1}] {d.title}\n{d.text[:2000]}" for i, d in enumerate(documents[:8])
+                f"[src-{i + 1}] {d.title}\n" + "\n".join(sentences(d.text)[:12])[:6000]
+                for i, d in enumerate(documents[:8])
             )
             chat = ChatRequest(
                 instructions=_SYSTEM,
@@ -267,8 +282,8 @@ class ResearchAdapter:
             )
             try:
                 response = self.provider.complete(chat)
-            except ProviderCallError as exc:
-                log["known_gaps"].append(f"tool loop stopped: provider error ({exc})")
+            except ProviderCallError:
+                log["known_gaps"].append("tool loop stopped: provider outcome unknown")
                 break
             generations.append(self._generation(response, chat, request))
             if response.cost_status == "unknown":
@@ -281,6 +296,9 @@ class ResearchAdapter:
                 decision = json.loads(response.content)
             except json.JSONDecodeError:
                 log["tool_calls"].append({"action": "invalid_json"})
+                continue
+            if not isinstance(decision, dict):
+                log["tool_calls"].append({"action": "invalid_shape"})
                 continue
             action = decision.get("action")
             if action == "fetch":
@@ -299,12 +317,29 @@ class ResearchAdapter:
                 for index, claim in enumerate(claims[:8]):
                     if claim.get("kind") not in CLAIM_KINDS:
                         continue
+                    text = str(claim.get("text", ""))
+                    links = claim.get("evidence") or []
+                    source_map = {s["source_id"]: s for s in self._sources}
+                    bound = []
+                    for link in links:
+                        if not isinstance(link, dict) or link.get("source_id") not in source_map:
+                            continue
+                        located = located_quote(text, link, source_map[link["source_id"]], store)
+                        if located:
+                            bound.append(located)
+                    if not links or len(bound) != len(links):
+                        raise WorkflowError(
+                            "E_EVIDENCE_MISSING",
+                            "Claim lacks an exact whole-sentence evidence mapping",
+                        )
                     valid_claims.append(
                         {
                             "claim_id": f"claim-{len(valid_claims) + 1}",
-                            "text": str(claim.get("text", ""))[:500],
+                            "text": text,
+                            "evidence": bound,
+                            "contradictions": claim.get("contradictions", []),
                             "kind": claim["kind"],
-                            "source_ids": [s["source_id"] for s in self._sources][:3] or ["src-1"],
+                            "source_ids": sorted({e["source_id"] for e in bound}),
                             "importance": "core"
                             if claim.get("importance") == "core"
                             else "supporting",
@@ -335,8 +370,6 @@ class ResearchAdapter:
         return generations
 
     def _generation(self, response, chat, request):
-        from ..contracts import VersionRef
-
         prompt_blob = None
         return GenerationRecord(
             provider=response.provider,
@@ -358,9 +391,9 @@ class ResearchAdapter:
             if response.cost_status != "unknown" and response.cost_minor is not None
             else None,
             cost_status=response.cost_status,
-            terms_ref=VersionRef(
-                id="provider-terms", version="1.0.0", digest="0" * 64, uri="internal://terms"
-            ),
+            # Draft invocation authorization is traceable; production provider terms
+            # and media rights still require their own registered records.
+            terms_ref=request.policy_bundle_ref,
         )
 
     # -- helpers ------------------------------------------------------------

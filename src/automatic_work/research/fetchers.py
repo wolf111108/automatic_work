@@ -8,9 +8,11 @@ the raw bytes and never fabricate text from titles.
 """
 
 import hashlib
+import time
 from dataclasses import dataclass, field
 
 from ..contracts import utcnow
+from ..errors import WorkflowError
 from ..storage import ObjectStore, canonical_bytes
 from .ssrf import UrlGuard
 
@@ -28,6 +30,8 @@ class FetchedDocument:
     content_digest: str
     snapshot_bytes: bytes
     media_type: str
+    is_summary: bool = False
+    feed_url: str | None = None
     fetched_at: str = field(default_factory=lambda: utcnow().isoformat())
 
 
@@ -42,32 +46,84 @@ class FetchClient:
     """HTTP fetch boundary with SSRF validation and manual redirect re-checks.
 
     A transport callable is injected so tests can mock responses; production
-    uses httpx with timeouts and a size cap.
+    pins validated public addresses with TLS hostname verification and a size cap.
     """
 
     def __init__(self, config, transport=None, guard=None):
         self.config = config
         self._transport = transport  # callable(url, timeout) -> (status, headers, body)
         self.guard = guard or UrlGuard(config.domain_allowlist or None)
+        self.requests = 0
+        self._deadline = time.monotonic() + config.tool_max_seconds
+
+    def begin_task(self, request):
+        self.requests = 0
+        remaining = (
+            (request.deadline_at - utcnow()).total_seconds()
+            if hasattr(request, "deadline_at")
+            else self.config.tool_max_seconds
+        )
+        self._deadline = time.monotonic() + min(remaining, self.config.tool_max_seconds)
 
     def _default_transport(self, url: str, timeout: float):
-        import httpx
+        import http.client
+        import socket
+        import ssl
+        from urllib.parse import urlsplit
 
-        response = httpx.get(
-            url,
-            timeout=timeout,
-            follow_redirects=False,
-            headers={"User-Agent": "automatic-work-research/0.3 (+read-only)"},
-        )
-        return response.status_code, dict(response.headers), response.content
+        parsed = urlsplit(url)
+        addresses = self.guard.public_addresses(url)
+        host, port = parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            # Connect to the address we just validated; never perform a second DNS lookup.
+            sock = socket.create_connection((addresses[0], port), timeout=timeout)
+            if parsed.scheme == "https":
+                try:
+                    sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+                except BaseException:
+                    sock.close()
+                    raise
+            connection.sock = sock
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+            connection.request(
+                "GET",
+                path,
+                headers={
+                    "Accept-Encoding": "identity",
+                    "User-Agent": "automatic-work-research/0.3.1 (+read-only)",
+                },
+            )
+            response = connection.getresponse()
+            body = response.read(self.config.fetch_max_bytes + 1)
+            if len(body) > self.config.fetch_max_bytes:
+                raise AccessRestricted(url, "response exceeds size limit")
+            return response.status, dict(response.getheaders()), body
+        except (OSError, http.client.HTTPException) as exc:
+            raise AccessRestricted(url, "network request failed") from exc
+        finally:
+            connection.close()
 
     def _fetch_following(self, url: str):
         current = url
         for _ in range(MAX_REDIRECTS):
+            if not self.config.fetch_enabled:
+                raise WorkflowError("E_ACCESS_RESTRICTED", "Public fetching is disabled")
+            if self.requests >= self.config.tool_max_calls or time.monotonic() >= self._deadline:
+                raise WorkflowError("E_FETCH_LIMIT", "Fetch call/time limit reached")
             self.guard.validate(current)
+            self.requests += 1
             status, headers, body = (self._transport or self._default_transport)(
-                current, self.config.fetch_timeout_seconds
+                current,
+                min(
+                    self.config.fetch_timeout_seconds, max(0.01, self._deadline - time.monotonic())
+                ),
             )
+            headers = {str(k).lower(): v for k, v in headers.items()}
+            if len(body) > self.config.fetch_max_bytes:
+                raise AccessRestricted(current, "response exceeds size limit")
             if status in (301, 302, 303, 307, 308):
                 location = headers.get("location") or headers.get("Location")
                 if not location:
@@ -132,7 +188,7 @@ class FetchClient:
         if parsed.get("bozo") and not parsed.get("entries"):
             raise AccessRestricted(final_url, "feed could not be parsed")
         documents = []
-        for entry in parsed.get("entries", []):
+        for entry in parsed.get("entries", [])[:10]:
             link = entry.get("link")
             if not link:
                 continue
@@ -154,6 +210,8 @@ class FetchClient:
                     content_digest=hashlib.sha256((text or title).encode("utf-8")).hexdigest(),
                     snapshot_bytes=canonical_bytes({"title": title, "link": link, "summary": text}),
                     media_type="application/rss+xml",
+                    is_summary=True,
+                    feed_url=final_url,
                 )
             )
         return documents

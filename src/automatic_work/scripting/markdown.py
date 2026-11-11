@@ -1,8 +1,6 @@
 """Human-readable Markdown view of a ScriptPackage, generated from the same
 version of the structured payload (never edited independently)."""
 
-from ..storage import canonical_bytes
-
 
 def render_markdown(payload: dict) -> str:
     lines: list[str] = []
@@ -49,5 +47,5 @@ def render_markdown(payload: dict) -> str:
 def markdown_blob(store, payload: dict):
     """Store the rendered Markdown as a blob and return (BlobRef dict, text)."""
     text = render_markdown(payload)
-    blob = store.blob(canonical_bytes({"markdown": text}), "text/markdown")
+    blob = store.blob(text.encode("utf-8"), "text/markdown")
     return blob.model_dump(mode="json"), text

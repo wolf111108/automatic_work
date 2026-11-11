@@ -1,66 +1,82 @@
-"""Deterministic arithmetic re-computation for numeric claims.
+"""Bounded arithmetic and source-linked calculation records; never eval()."""
 
-Numbers are never re-derived by the model. The verifier registers a
-calculation with explicit inputs, units, a formula description and the result;
-the record is content-addressed and referenced from the claim. A claim whose
-numbers cannot be re-computed stays unsupported regardless of prose quality.
-"""
-
+import ast
+import math
+import operator
 from datetime import datetime, timezone
+
+from ..storage import canonical_bytes
+
+OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+}
 
 
 def evaluate_expression(expression: str) -> float:
-    """Evaluate a restricted arithmetic expression (numbers and + - * / ( ) only)."""
-    allowed = set("0123456789.+-*/() ")
-    if not expression or set(expression) - allowed:
-        raise ValueError("expression contains disallowed characters")
+    if not expression or len(expression) > 256:
+        raise ValueError("expression length out of bounds")
+    nesting = peak = 0
+    for character in expression:
+        nesting += (character == "(") - (character == ")")
+        peak = max(peak, nesting)
+    if peak > 16:
+        raise ValueError("expression too deeply parenthesized")
     try:
-        # pylint: disable=eval-used
-        result = eval(expression, {"__builtins__": {}}, {})  # noqa: S307 - restricted grammar
-    except ZeroDivisionError as exc:
-        raise ValueError("division by zero") from exc
-    except SyntaxError as exc:
-        raise ValueError("invalid expression") from exc
-    if not isinstance(result, (int, float)):
-        raise ValueError("expression did not yield a number")
-    return float(result)
+        tree = ast.parse(expression, mode="eval")
+        if len(list(ast.walk(tree))) > 64:
+            raise ValueError("expression too complex")
+
+        def visit(node, depth=0):
+            if depth > 16:
+                raise ValueError("expression too deep")
+            if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+                value = float(node.value)
+            elif isinstance(node, ast.BinOp) and type(node.op) in OPS:
+                value = OPS[type(node.op)](
+                    visit(node.left, depth + 1), visit(node.right, depth + 1)
+                )
+            elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                value = visit(node.operand, depth + 1) * (
+                    -1 if isinstance(node.op, ast.USub) else 1
+                )
+            else:
+                raise ValueError("disallowed arithmetic operation")
+            if not math.isfinite(value) or abs(value) > 1e18:
+                raise ValueError("result outside finite bounded range")
+            return value
+
+        return visit(tree.body)
+    except (SyntaxError, ZeroDivisionError, OverflowError, TypeError) as exc:
+        raise ValueError("invalid arithmetic") from exc
 
 
 def percentage(part: float, whole: float) -> float | None:
     if whole == 0:
-        return None  # denominator zero is recorded as unknown, not zero
+        return None
     return part / whole * 100.0
 
 
 class CalculationLedger:
-    """Registers deterministic calculations and returns calculation records."""
-
     def __init__(self, store):
-        self.store = store
-        self._records: list[dict] = []
+        self.store, self._records = store, []
 
-    def register(
-        self,
-        claim_id: str,
-        inputs: dict[str, float | int | str],
-        unit: str,
-        formula: str,
-        expression: str,
-    ) -> dict:
-        result = evaluate_expression(expression)
+    def register(self, claim_id, inputs, unit, formula, expression, **evidence):
         record = {
-            "calculation_id": f"calc-{claim_id}-{len(self._records) + 1}",
             "claim_id": claim_id,
             "inputs": inputs,
             "unit": unit,
             "formula": formula,
             "expression": expression,
-            "result": result,
+            "result": evaluate_expression(expression),
             "computed_at": datetime.now(timezone.utc).isoformat(),
-            "tool": "deterministic-arithmetic-1.0",
+            "tool": "bounded-arithmetic-0.3.1",
+            **evidence,
         }
         self._records.append(record)
-        return record
+        return self.store.blob(canonical_bytes(record)).model_dump(mode="json")
 
-    def records(self) -> list[dict]:
+    def records(self):
         return list(self._records)

@@ -60,6 +60,17 @@ CREATE TABLE IF NOT EXISTS provider_calls (
 """
 
 
+MIGRATION_002 = """
+CREATE TABLE IF NOT EXISTS provider_intents (
+    request_key TEXT PRIMARY KEY, task_id TEXT NOT NULL, run_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, reservation_id TEXT NOT NULL,
+    state TEXT NOT NULL, response_ref TEXT, created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS provider_intents_task ON provider_intents(task_id);
+"""
+
+
 def _applied_versions(db: sqlite3.Connection) -> set[int]:
     db.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -83,7 +94,11 @@ def migrate(db: sqlite3.Connection) -> list[int]:
     versions = _applied_versions(db)
     pragmas = _user_version(db)
     applied = []
-    plan = [(0, "baseline-0.2.0", BASELINE_SCHEMA), (1, "draft-mode-0.3.0", MIGRATION_001)]
+    plan = [
+        (0, "baseline-0.2.0", BASELINE_SCHEMA),
+        (1, "draft-mode-0.3.0", MIGRATION_001),
+        (2, "durable-provider-intents-0.3.1", MIGRATION_002),
+    ]
     target = max(v for v, _, _ in plan)
     if pragmas > target:
         raise WorkflowError(

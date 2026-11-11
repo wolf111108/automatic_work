@@ -18,7 +18,8 @@ BLOCKED_HOSTS = ("metadata.google.internal", "instance-data", "169.254.169.254")
 
 def _forbidden_ip(address) -> bool:
     return (
-        address.is_loopback
+        not address.is_global
+        or address.is_loopback
         or address.is_private
         or address.is_link_local
         or address.is_multicast
@@ -44,7 +45,7 @@ class UrlGuard:
         self.allowlist = [a.lower() for a in (allowlist or [])]
         self.resolver = resolver
 
-    def validate(self, url: str) -> str:
+    def public_addresses(self, url: str) -> list[str]:
         if not url or len(url) > 2048:
             raise WorkflowError("E_ACCESS_RESTRICTED", "URL is empty or too long")
         if url.startswith("data:") or url.startswith("javascript:"):
@@ -52,6 +53,15 @@ class UrlGuard:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
             raise WorkflowError("E_ACCESS_RESTRICTED", f"Scheme not allowed: {parsed.scheme}")
+        if parsed.username or parsed.password:
+            raise WorkflowError("E_ACCESS_RESTRICTED", "URL credentials are not allowed")
+        try:
+            if parsed.port not in (None, 80, 443):
+                raise WorkflowError(
+                    "E_ACCESS_RESTRICTED", "Only standard public HTTP ports are allowed"
+                )
+        except ValueError as exc:
+            raise WorkflowError("E_ACCESS_RESTRICTED", "Invalid URL port") from exc
         host = (parsed.hostname or "").lower()
         if not host or any(host == b or host.endswith("." + b) for b in BLOCKED_HOSTS):
             raise WorkflowError("E_ACCESS_RESTRICTED", f"Host not allowed: {host}")
@@ -59,7 +69,10 @@ class UrlGuard:
             raise WorkflowError(
                 "E_ACCESS_RESTRICTED", f"Host is not on the configured allowlist: {host}"
             )
-        for raw in self.resolver(host):
+        addresses = self.resolver(host)
+        if not addresses:
+            raise WorkflowError("E_ACCESS_RESTRICTED", "No public address resolved")
+        for raw in addresses:
             try:
                 address = ipaddress.ip_address(raw.split("%")[0])
             except ValueError as exc:
@@ -70,6 +83,10 @@ class UrlGuard:
                 raise WorkflowError(
                     "E_ACCESS_RESTRICTED", f"Resolved address is not public: {address}"
                 )
+        return addresses
+
+    def validate(self, url: str) -> str:
+        self.public_addresses(url)
         return url
 
 

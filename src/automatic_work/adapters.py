@@ -172,41 +172,45 @@ def offline_adapters() -> dict[str, StageAdapter]:
     }
 
 
-def build_adapters(config, provider=None) -> dict[str, StageAdapter]:
-    """Configurable adapter registry; keeps the StageAdapter interface unchanged.
+class DraftPlanner(OfflinePlanner):
+    def execute(self, request, inputs, store, config):
+        out = super().execute(request, inputs, store, config)
+        if out.error:
+            return out
+        out.payload.update(
+            {
+                "audience": "中文技术内容读者",
+                "value_proposition": config["objective"],
+                "account_ref": "internal-draft-only",
+                "success_metrics": ["grounded_script"],
+                "topic_constraints": {
+                    "include": [config.get("topic") or config["objective"]],
+                    "exclude": [],
+                },
+                "guardrails": ["no_publishing", "evidence_bound_text", "bounded_cost"],
+            }
+        )
+        out.payload["budget"]["content_limit"]["amount_minor"] = config["content_budget_minor"]
+        out.payload["budget"]["daily_limit"]["amount_minor"] = config["daily_budget_minor"]
+        return out
 
-    fixture mode reproduces offline_adapters() exactly. draft mode wires real
-    adapters where configured and leaves everything else explicitly blocked.
-    """
+
+def build_adapters(config, provider=None) -> dict[str, StageAdapter]:
     from .stages import STAGES
 
     if not config.is_draft:
         return offline_adapters()
+    from .research.agent import ResearchAdapter
+    from .scripting.agent import ScriptAdapter
+    from .verification.agent import VerificationAdapter
 
-    adapters: dict[str, StageAdapter] = {stage: UnconfiguredAdapter() for stage in STAGES}
-    adapters["WF00"] = OfflinePlanner()
-    if config.research_mode == "real":
-        try:
-            from .research.agent import ResearchAdapter
-
-            adapters["WF01"] = ResearchAdapter(provider=provider, config=config)
-        except ImportError:  # module not implemented yet in this slice
-            pass
-    else:
-        adapters["WF01"] = OfflineResearch()
+    adapters = {stage: UnconfiguredAdapter() for stage in STAGES}
+    adapters["WF00"] = DraftPlanner()
+    adapters["WF01"] = (
+        ResearchAdapter(provider, config) if config.research_mode == "real" else OfflineResearch()
+    )
     if config.verification_mode == "real":
-        try:
-            from .verification.agent import VerificationAdapter
-
-            adapters["WF02"] = VerificationAdapter(provider=provider, config=config)
-        except ImportError:
-            pass
+        adapters["WF02"] = VerificationAdapter(config=config)
     if config.script_mode == "real":
-        try:
-            from .scripting.agent import ScriptAdapter
-
-            adapters["WF03"] = ScriptAdapter(provider=provider, config=config)
-        except ImportError:
-            pass
-    return adapters
+        adapters["WF03"] = ScriptAdapter(provider, config)
     return adapters

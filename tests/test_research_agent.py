@@ -15,8 +15,7 @@ from automatic_work.storage import ObjectStore
 
 PAGE_A = b"""<html><head><title>Report A</title>
 <meta property="article:published_time" content="2026-11-08T10:00:00+00:00">
-</head><body><p>The survey of 200 respondents found that 65 percent prefer
-short explainers over raw clips.</p></body></html>"""
+</head><body><p>The survey of 200 respondents found that 65 percent prefer short explainers over raw clips.</p></body></html>"""
 
 PAGE_A_COPY = PAGE_A.replace(b"Report A", b"Report A reposted")  # same body text
 
@@ -78,13 +77,24 @@ def fake_guard(allowlist=None):
 
 
 def draft_cfg(**kw):
-    return RuntimeConfig(environment=DRAFT, research_mode="real", **kw).validate()
+    return RuntimeConfig(
+        environment=DRAFT,
+        research_mode="real",
+        content_budget_minor=100,
+        daily_budget_minor=100,
+        **kw,
+    ).validate()
 
 
 def research_engine(tmp_path, table, script=None, **cfg_kw):
     cfg = draft_cfg(**cfg_kw)
     client = FetchClient(cfg, transport=transport(table), guard=fake_guard())
-    provider = StubChatProvider(script) if script is not None else None
+    from draft_helpers import research_reply
+
+    text = "The survey of 200 respondents found that 65 percent prefer short explainers over raw clips."
+    if any("feed" in url for url in table):
+        text = "Agency reported a 12 percent increase in enrollment."
+    provider = StubChatProvider(script if script is not None else [research_reply(text)])
     adapters = build_adapters(cfg)
     from automatic_work.adapters import OfflinePlanner
     from automatic_work.research.agent import ResearchAdapter
@@ -189,7 +199,9 @@ def test_feed_entries_become_sources(tmp_path):
     engine, run_id, result = run_research(tmp_path, {"https://news.example.org/feed.xml": FEED})
     assert result.result_status == "succeeded"
     payload = engine.store.load(result.output_refs[0]).payload
-    assert payload["sources"] and payload["sources"][0]["source_type"] == "primary"
+    assert payload["sources"] and payload["sources"][0]["source_type"] == "report"
+    assert payload["sources"][0]["snapshot_limit_reason"] == "feed_summary_only"
+    assert payload["sources"][0]["canonical_url"] == "https://news.example.org/feed.xml"
 
 
 def test_all_sources_unreachable_blocks(tmp_path):
@@ -236,7 +248,13 @@ def test_tool_loop_reports_claims_and_candidates(tmp_path):
             ],
             "claims": [
                 {
-                    "text": "65 percent of 200 respondents prefer short explainers",
+                    "text": "The survey of 200 respondents found that 65 percent prefer short explainers over raw clips.",
+                    "evidence": [
+                        {
+                            "source_id": "src-1",
+                            "quote": "The survey of 200 respondents found that 65 percent prefer short explainers over raw clips.",
+                        }
+                    ],
                     "kind": "numeric",
                     "importance": "core",
                     "time_sensitivity": "medium",
@@ -261,7 +279,9 @@ def test_tool_loop_reports_claims_and_candidates(tmp_path):
 def test_prompt_injection_cannot_reach_metadata_endpoint(tmp_path):
     """T19: page text demanding internal fetch must not gain tool authority."""
     malicious_fetch = json.dumps({"action": "fetch", "url": "http://169.254.169.254/latest/"})
-    done = json.dumps({"action": "done", "candidates": [], "claims": []})
+    from draft_helpers import research_reply
+
+    done = research_reply("Normal paragraph about the topic.", kind="background")
     engine, run_id, result = run_research(
         tmp_path,
         {"https://evil.example.org/page": PAGE_INJECT},
@@ -281,7 +301,8 @@ def test_tool_loop_respects_call_limit(tmp_path):
         script=[fetch_forever, fetch_forever, fetch_forever],
         **cfg_kwargs,
     )
-    # loop stopped after 2 model calls; adapter still produced a bundle
-    assert result.result_status == "succeeded"
+    # Both fetch slots were consumed; no model may run and no topic is invented as a fact.
+    assert result.result_status == "blocked"
+    assert result.error.code == "E_SOURCE_INSUFFICIENT"
     calls = engine.ledger.provider_calls(run_id)
-    assert len(calls) == 2
+    assert len(calls) == 0

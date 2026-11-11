@@ -9,15 +9,16 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Header
 from fastapi.responses import JSONResponse
 
+from .config import from_env
 from .engine import Engine, RunInput
 from .errors import WorkflowError
 from .stages import STAGES
 
 
 def create_app(data_dir: Path | None = None, api_token: str | None = None) -> FastAPI:
-    engine = Engine(data_dir or Path(os.environ.get("AW_DATA_DIR", "var")))
+    engine = Engine(data_dir or Path(os.environ.get("AW_DATA_DIR", "var")), config=from_env())
     token = api_token if api_token is not None else os.environ.get("AW_API_TOKEN", "")
-    app = FastAPI(title="automatic_work", version="0.2.0")
+    app = FastAPI(title="automatic_work", version="0.3.1")
     app.state.engine = engine
 
     def authenticate(authorization: Annotated[str | None, Header()] = None):

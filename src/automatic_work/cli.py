@@ -26,12 +26,17 @@ def main():
     draft.add_argument("--topic", required=True)
     draft.add_argument("--source", action="append", default=[], help="RSS or page URL (repeatable)")
     draft.add_argument("--objective", default=None)
-    draft.add_argument("--content-budget", type=int, default=100, help="CNY minor units")
-    draft.add_argument("--daily-budget", type=int, default=200, help="CNY minor units")
+    draft.add_argument("--content-budget", type=int, default=None, help="CNY minor units")
+    draft.add_argument("--daily-budget", type=int, default=None, help="CNY minor units")
     draft.add_argument("--deadline-minutes", type=int, default=30)
     for action in ("status", "advance", "stop", "archive"):
         cmd = sub.add_parser(action)
         cmd.add_argument("run_id")
+    export = sub.add_parser(
+        "export-script", help="Export current ScriptPackage and Markdown without overwrite"
+    )
+    export.add_argument("run_id")
+    export.add_argument("--output", type=Path, required=True)
     sub.add_parser("init")
     sub.add_parser("recovery")
     sub.add_parser("reconcile", help="List unknown costs, effects and expired leases")
@@ -62,11 +67,32 @@ def main():
         return
     from .config import from_env
 
-    config = from_env()
+    readonly = args.command in (
+        "status",
+        "reconcile",
+        "provider-calls",
+        "recovery",
+        "export-script",
+        "stop",
+        "init",
+        "demo",
+    )
+    from .config import RuntimeConfig
+
+    config = RuntimeConfig() if readonly else from_env()
     if args.command == "draft":
-        engine = Engine(args.data_dir, config=config)
-    else:
-        engine = Engine(args.data_dir)
+        if not config.is_draft:
+            parser.error("Set AW_ENVIRONMENT=draft and the three stage modes before drafting")
+        # CLI flags are an explicit local operator approval; API bodies cannot raise ceilings.
+        from dataclasses import replace
+
+        overrides = {}
+        if args.content_budget is not None:
+            overrides["content_budget_minor"] = args.content_budget
+        if args.daily_budget is not None:
+            overrides["daily_budget_minor"] = args.daily_budget
+        config = replace(config, **overrides).validate()
+    engine = Engine(args.data_dir, config=None if args.command == "demo" else config)
     try:
         if args.command == "demo":
             result = engine.demo(
@@ -83,6 +109,8 @@ def main():
                 daily_budget_minor=args.daily_budget,
             )
             result = engine.draft(spec)
+        elif args.command == "export-script":
+            result = engine.export_script(args.run_id, args.output)
         elif args.command == "init":
             result = {"status": "initialized", "data_dir": str(args.data_dir.resolve())}
         elif args.command == "status":

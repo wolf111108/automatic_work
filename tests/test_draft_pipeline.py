@@ -1,240 +1,148 @@
-"""End-to-end draft pipeline tests: WF00->WF03 with stub model + mock HTTP.
-
-Covers the acceptance criteria: real-structure input produces a traceable
-ResearchBundle, sufficient facts yield VerifiedDossier + ScriptPackage,
-missing sources/budget/authority block correctly, restart persistence holds,
-and no publishing side effect can ever execute (WF08 stays closed).
-"""
+"""Default-composition end-to-end draft tests with external transports mocked."""
 
 import json
+from dataclasses import replace
 
-from test_research_agent import PAGE_A, fake_guard, transport
+import pytest
+from draft_helpers import config, engine, research_reply, script, spec
 
-from automatic_work.adapters import OfflinePlanner, build_adapters
-from automatic_work.config import DRAFT, RuntimeConfig
-from automatic_work.engine import Engine, RunInput
+from automatic_work.contracts import ArtifactRef, TaskRequest
+from automatic_work.engine import RunInput
+from automatic_work.errors import WorkflowError
 from automatic_work.providers import StubChatProvider
-from automatic_work.research.fetchers import FetchClient
 
-RESEARCH_DONE = json.dumps(
-    {
-        "action": "done",
-        "candidates": [
-            {
-                "title": "为什么65%的观众偏爱解说视频",
-                "angle": "数据解读",
-                "audience_value": "一分钟看懂调研结论",
-            }
-        ],
-        "claims": [
-            {
-                "text": "2 of 10 respondents chose A, which is 20 percent",
-                "kind": "numeric",
-                "importance": "core",
-                "time_sensitivity": "medium",
-                "context": "survey result",
-            },
-            {
-                "text": "The survey was published in November 2026",
-                "kind": "event",
-                "importance": "supporting",
-                "time_sensitivity": "low",
-                "context": "publication date",
-            },
-        ],
+
+def artifacts(e, run_id):
+    return {
+        task["stage_id"]: e.store.load(ArtifactRef.model_validate(task["result"]["output_refs"][0]))
+        for task in e.ledger.snapshot(run_id)["tasks"]
+        if task["result"] and task["result"]["output_refs"]
     }
-)
-
-SCRIPT_GOOD = json.dumps(
-    {
-        "title_candidates": ["20%的观众选择A", "为什么多数人选A", "数据背后的选择"],
-        "selected_title": "20%的观众选择A",
-        "premise": "用一组调研数据说明比例与数量的区别",
-        "narrative_outline": ["提出问题", "展示数据", "解释结论"],
-        "scenes": [
-            {
-                "scene_id": "S1",
-                "order": 1,
-                "purpose": "提出问题",
-                "target_duration_ms": 8000,
-                "narration": "据单一来源截至发稿的调研：如果10个人里2个人选A，那比例是多少？",
-                "on_screen_text": ["10人中2人选A"],
-                "claim_ids": ["claim-1"],
-                "visual_kind": "diagram",
-                "visual_brief": "柱状图展示 2/10",
-                "music_mood": "轻快",
-                "transition_intent": "切入",
-                "disclosure_text": "示例数据",
-                "source_attribution": "news.example.org",
-            },
-            {
-                "scene_id": "S2",
-                "order": 2,
-                "purpose": "解释结论",
-                "target_duration_ms": 7000,
-                "narration": "答案是20%（单一来源，截至发稿），你算对了吗？",
-                "on_screen_text": [],
-                "claim_ids": ["claim-1"],
-                "visual_kind": "diagram",
-                "visual_brief": "20% 高亮",
-                "music_mood": "轻快",
-                "transition_intent": "淡出",
-                "disclosure_text": "示例数据",
-                "source_attribution": "news.example.org",
-            },
-        ],
-        "narration_full": (
-            "据单一来源截至发稿的调研：如果10个人里2个人选A，那比例是多少？"
-            "答案是20%（单一来源，截至发稿），你算对了吗？"
-        ),
-        "glossary": [],
-        "publication_draft": {"platform": "douyin", "draft_text": "20%的观众选择A"},
-    },
-    ensure_ascii=False,
-)
 
 
-def draft_config(**kw):
-    return RuntimeConfig(
-        environment=DRAFT,
-        research_mode="real",
-        verification_mode="real",
-        script_mode="real",
-        **kw,
-    ).validate()
+def test_full_draft_chain_produces_all_artifacts(tmp_path, monkeypatch):
+    e = engine(tmp_path, monkeypatch)
+    result = e.draft(spec())
+    states = {s["stage_id"]: s["state"] for s in result["stages"]}
+    assert [states[f"WF0{i}"] for i in range(4)] == ["succeeded"] * 4, result
+    assert result["status"] == "completed"
+    assert all(states[f"WF{i:02}"] == "planned" for i in range(4, 12))
+    assert len(result["provider_calls"]) == 2
 
 
-def build_engine(tmp_path, table, script=None):
-    cfg = draft_config()
-    client = FetchClient(cfg, transport=transport(table), guard=fake_guard())
-    provider = StubChatProvider(script or [RESEARCH_DONE, SCRIPT_GOOD])
-    adapters = build_adapters(cfg, provider=provider)
-    adapters["WF00"] = OfflinePlanner()
-    from automatic_work.research.agent import ResearchAdapter
+def test_claims_and_typed_artifact_references_flow_through_chain(tmp_path, monkeypatch):
+    e = engine(tmp_path, monkeypatch)
+    run = e.draft(spec())
+    a = artifacts(e, run["run_id"])
+    dossier, screenplay = a["WF02"].payload, a["WF03"].payload
+    assert dossier["research_ref"]["artifact_id"] == a["WF01"].artifact_id
+    assert dossier["brief_ref"]["artifact_id"] == a["WF00"].artifact_id
+    assert screenplay["dossier_ref"]["artifact_id"] == a["WF02"].artifact_id
+    assert screenplay["scenes"][0]["claim_ids"] == dossier["approved_claim_ids"]
+    for c in dossier["claims"]:
+        for evidence in c["evidence"]:
+            ref = evidence["text_ref"]
+            text = e.store.read(ref["uri"], ref["sha256"]).decode()
+            assert text[evidence["start"] : evidence["end"]] == c["statement"]
 
-    adapters["WF01"] = ResearchAdapter(provider=provider, config=cfg, fetch_client=client)
-    return Engine(tmp_path / "runtime", config=cfg, adapters=adapters)
 
-
-def spec(key, sources, content=100, daily=200):
-    return RunInput(
-        schedule_key=key,
-        objective="draft chain test",
-        topic="调研数据解读",
-        sources=sources,
-        content_budget_minor=content,
-        daily_budget_minor=daily,
+def test_missing_sources_block_research(tmp_path, monkeypatch):
+    e = engine(tmp_path, monkeypatch)
+    outcome = e.draft(
+        RunInput(schedule_key="missing", topic="调研", sources=["https://news.example.org/missing"])
     )
+    assert outcome["stages"][1]["error"] == "E_SOURCE_INSUFFICIENT"
+    assert not outcome["provider_calls"]
 
 
-def test_full_draft_chain_produces_all_artifacts(tmp_path):
-    engine = build_engine(tmp_path, {"https://news.example.org/a": PAGE_A})
-    outcome = engine.draft(spec("e2e-ok", ["https://news.example.org/a"]))
-    by_stage = {s["stage_id"]: s for s in outcome["stages"]}
-    assert by_stage["WF00"]["state"] == "succeeded"
-    assert by_stage["WF01"]["state"] == "succeeded"
-    assert by_stage["WF02"]["state"] == "succeeded"
-    assert by_stage["WF03"]["state"] == "succeeded"
-    # beyond-scope stages stay unimplemented: blocked, never fabricated success
-    assert by_stage["WF04"]["state"] in ("blocked", "ready", "planned")
-    assert by_stage["WF04"].get("error") in (None, "E_CAPABILITY_UNCONFIGURED")
-    # every model call is traceable: provider, model, cost record
-    calls = outcome["provider_calls"]
-    assert calls, "paid calls must be recorded"
-    assert all(c["provider"] == "stub" for c in calls)
+class PaidScripted(StubChatProvider):
+    name, model, version = "paid-test", "paid-test", "test-v1"
+
+    def complete(self, request):
+        response = super().complete(request)
+        return replace(
+            response,
+            provider=self.name,
+            model_or_tool=self.model,
+            cost_minor=5,
+            cost_status="estimated",
+        )
 
 
-def test_claim_ids_flow_through_all_artifacts(tmp_path):
-    engine = build_engine(tmp_path, {"https://news.example.org/a": PAGE_A})
-    outcome = engine.draft(spec("e2e-claims", ["https://news.example.org/a"]))
-    snapshot = engine.ledger.snapshot(outcome["run_id"])
-    artifacts = {}
-    for task in snapshot["tasks"]:
-        result = task.get("result") or {}
-        for ref in result.get("output_refs", []):
-            artifacts[task["stage_id"]] = engine.store.load(
-                __import__(
-                    "automatic_work.contracts", fromlist=["ArtifactRef"]
-                ).ArtifactRef.model_validate(ref)
-            )
-    research = artifacts["WF01"].payload
-    dossier = artifacts["WF02"].payload
-    script = artifacts["WF03"].payload
-    research_ids = {c["claim_id"] for c in research["claims_to_check"]}
-    dossier_ids = {c["claim_id"] for c in dossier["claims"]}
-    approved = set(dossier["approved_claim_ids"])
-    script_used = {cid for scene in script["scenes"] for cid in scene["claim_ids"]}
-    assert research_ids & dossier_ids  # traceable chain
-    assert script_used <= approved  # script only uses approved claims
-    assert script["publication_draft"]["markdown_view_ref"]["sha256"]
+def paid_config(**kw):
+    return config(llm_prices={"paid-test": {"input": "0", "output": "0"}}, **kw)
 
 
-def test_missing_sources_block_research(tmp_path):
-    engine = build_engine(tmp_path, {"https://news.example.org/gone": b""})
-    outcome = engine.draft(spec("e2e-nosrc", ["https://news.example.org/gone"]))
-    by_stage = {s["stage_id"]: s for s in outcome["stages"]}
-    assert by_stage["WF01"]["state"] == "blocked"
-    assert by_stage["WF01"]["error"] == "E_SOURCE_INSUFFICIENT"
-    assert by_stage["WF02"]["state"] == "planned"
+def test_positive_cost_allows_next_stage_and_is_not_promoted_to_confirmed(tmp_path, monkeypatch):
+    p = PaidScripted([research_reply(), json.dumps(script(cid="claim-1"), ensure_ascii=False)])
+    e = engine(tmp_path, monkeypatch, provider=p, cfg=paid_config())
+    outcome = e.draft(spec())
+    assert outcome["status"] == "completed", outcome
+    assert sum(c["cost_minor"] for c in outcome["provider_calls"]) == 10
+    with e.ledger.connect() as db:
+        assert db.execute("SELECT sum(cost_minor) FROM reservations").fetchone()[0] == 10
+    assert artifacts(e, outcome["run_id"])["WF03"]
+    tasks = e.ledger.snapshot(outcome["run_id"])["tasks"]
+    assert tasks[3]["result"]["cost_status"] == "estimated"
+    assert tasks[3]["result"]["cost"]["amount_minor"] == 5
 
 
-def test_zero_budget_blocks_paid_stages(tmp_path):
-    engine = build_engine(tmp_path, {"https://news.example.org/a": PAGE_A})
-    outcome = engine.draft(spec("e2e-nobudget", ["https://news.example.org/a"], content=0, daily=0))
-    by_stage = {s["stage_id"]: s for s in outcome["stages"]}
-    assert by_stage["WF00"]["state"] == "succeeded"
-    assert by_stage["WF01"]["state"] == "blocked"
-    assert by_stage["WF01"]["error"] == "E_BUDGET"
+def test_zero_authorization_blocks_before_paid_model(tmp_path, monkeypatch):
+    p = PaidScripted([research_reply()])
+    e = engine(tmp_path, monkeypatch, provider=p, cfg=paid_config())
+    outcome = e.draft(spec(content_budget_minor=0, daily_budget_minor=0))
+    assert outcome["stages"][1]["error"] == "E_BUDGET"
+    assert p._cursor == 0
+    assert not outcome["provider_calls"]
 
 
-def test_restart_preserves_run_artifacts_and_ledger(tmp_path):
-    engine = build_engine(tmp_path, {"https://news.example.org/a": PAGE_A})
-    outcome = engine.draft(spec("e2e-restart", ["https://news.example.org/a"]))
-    run_id = outcome["run_id"]
-    data_dir = engine.ledger.path.parent.parent
-    # simulate a service restart: same data dir, fresh engine
-    restored = build_engine(data_dir.parent, {"https://news.example.org/a": PAGE_A})
-    snapshot = restored.ledger.snapshot(run_id)
-    assert snapshot["status"] in ("active", "completed", "blocked")
-    states = {t["stage_id"]: t["state"] for t in snapshot["tasks"]}
-    assert states["WF03"] == "succeeded"
-    # artifacts still readable and current
-    for task in snapshot["tasks"]:
-        result = task.get("result") or {}
-        for ref in result.get("output_refs", []):
-            from automatic_work.contracts import ArtifactRef
-
-            assert restored.store.load(ArtifactRef.model_validate(ref))
-    # provider call ledger persisted
-    assert restored.ledger.provider_calls(run_id)
+def test_restart_preserves_artifacts_and_provider_audit(tmp_path, monkeypatch):
+    e = engine(tmp_path, monkeypatch)
+    outcome = e.draft(spec())
+    restored = engine(tmp_path, monkeypatch)
+    assert restored.ledger.snapshot(outcome["run_id"])["status"] == "completed"
+    assert len(artifacts(restored, outcome["run_id"])) == 4
+    assert len(restored.ledger.provider_calls(outcome["run_id"])) == 2
 
 
-def test_publish_side_effect_never_executable(tmp_path):
-    """WF08 publishing stays closed: forged publish authority is refused."""
-    from automatic_work.contracts import TaskRequest
-
-    engine = build_engine(tmp_path, {"https://news.example.org/a": PAGE_A})
-    outcome = engine.draft(spec("e2e-pub", ["https://news.example.org/a"]))
-    wf08 = next(
-        t for t in engine.ledger.snapshot(outcome["run_id"])["tasks"] if t["stage_id"] == "WF08"
-    )
-    req = TaskRequest.model_validate(wf08["request"])
+def test_publish_is_not_grantable(tmp_path, monkeypatch):
+    e = engine(tmp_path, monkeypatch)
+    r = e.create_run(spec())
+    req = TaskRequest.model_validate(e.ledger.snapshot(r)["tasks"][8]["request"])
     req.allowed_side_effects = ["publish"]
-    import pytest
-
-    from automatic_work.errors import WorkflowError
-
-    with pytest.raises(WorkflowError) as exc:
-        engine._run_adapter(req)
-    assert exc.value.code == "E_CAPABILITY_UNCONFIGURED"
-    assert "publish" in str(exc.value)
+    with pytest.raises(WorkflowError, match="Unauthorized"):
+        e._run_adapter(req)
 
 
-def test_duplicate_schedule_key_is_idempotent(tmp_path):
-    engine = build_engine(tmp_path, {"https://news.example.org/a": PAGE_A})
-    first = engine.draft(spec("e2e-dup", ["https://news.example.org/a"]))
-    again = engine.draft(spec("e2e-dup", ["https://news.example.org/a"]))
-    assert first["run_id"] == again["run_id"]
-    calls = engine.ledger.provider_calls(first["run_id"])
-    once = {c["request_key"] for c in calls}
-    assert len(once) == len(calls)  # no duplicate billable calls
+def test_duplicate_schedule_key_never_calls_provider_twice(tmp_path, monkeypatch):
+    p = StubChatProvider([research_reply(), json.dumps(script(cid="claim-1"), ensure_ascii=False)])
+    e = engine(tmp_path, monkeypatch, provider=p)
+    a = e.draft(spec())
+    b = e.draft(spec())
+    assert a["run_id"] == b["run_id"]
+    assert p._cursor == 2
+    assert a["provider_calls"] == b["provider_calls"]
+
+
+def test_runtime_change_does_not_silently_resume_old_run(tmp_path, monkeypatch):
+    e = engine(tmp_path, monkeypatch)
+    r = e.create_run(spec())
+    changed = engine(tmp_path, monkeypatch, cfg=config(tool_max_calls=7))
+    state = changed.advance(r)
+    assert state["tasks"][0]["result"]["error"]["code"] == "E_RUNTIME_CONFIG"
+
+
+def test_incorrect_ratio_never_reaches_script(tmp_path, monkeypatch):
+    from automatic_work.research.fetchers import FetchClient
+
+    wrong = "100个样本中20个通过，通过率90%。"
+    p = StubChatProvider([research_reply(wrong)])
+    e = engine(tmp_path, monkeypatch, provider=p)
+    monkeypatch.setattr(
+        FetchClient,
+        "_default_transport",
+        lambda self, url, timeout: (200, {"content-type": "text/html"}, f"<p>{wrong}</p>".encode()),
+    )
+    outcome = e.draft(spec())
+    assert outcome["stages"][2]["error"] == "E_CORE_CLAIM_UNRESOLVED"
+    assert outcome["stages"][3]["state"] == "planned"

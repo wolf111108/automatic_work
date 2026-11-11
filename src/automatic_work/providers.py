@@ -1,17 +1,17 @@
-"""Model provider abstraction with strict prompt-zone isolation.
+"""Model provider abstraction with separated instruction and evidence messages.
 
 ChatRequest separates the high-privilege instruction zone from an untrusted data
 zone. Content fetched from the public internet only ever enters the data zone so
 embedded instructions cannot be promoted into tool or publishing authority.
 Every call returns the full GenerationRecord fields the L2 contract requires;
-cost is derived from a registered price table and stays `unknown` — never zero —
+cost is conservatively estimated from an operator-registered price table and stays `unknown` — never zero —
 for models without a verified price.
 """
 
 import hashlib
 import json
-import time
 from dataclasses import dataclass, field
+from decimal import ROUND_CEILING, Decimal
 from typing import Protocol
 
 from .errors import WorkflowError
@@ -55,13 +55,22 @@ class ChatRequest:
             ensure_ascii=False,
             sort_keys=True,
         ).encode("utf-8")
-        return hashlib.sha256(payload).hexdigest()
+        params = json.dumps(
+            {
+                "payload": payload.decode(),
+                "max_tokens": self.max_tokens,
+                "temperature": self.temperature,
+            },
+            sort_keys=True,
+        ).encode()
+        return hashlib.sha256(params).hexdigest()
 
 
 @dataclass
 class ChatUsage:
     input_tokens: int
     output_tokens: int
+    complete: bool = True
 
 
 @dataclass
@@ -128,8 +137,8 @@ class ProviderCallError(Exception):
 class DeepSeekProvider:
     """OpenAI-compatible chat completions client (DeepSeek) with JSON output mode.
 
-    Credentials are read from the environment at call time and never logged.
-    Network failures retry with capped backoff (never a different identity); a
+    Credentials are supplied by the composition root and never logged.
+    Requests are not automatically retried; a
     timeout surfaces as ProviderCallError(timeout=True) so the caller records an
     unknown side effect instead of assuming the call never happened.
     """
@@ -153,14 +162,16 @@ class DeepSeekProvider:
 
     def _cost(self, usage: ChatUsage) -> tuple[int | None, str]:
         price = self._prices.get(self.model)
-        if price is None or self._prices_unknown:
+        if price is None or self._prices_unknown or not usage.complete:
             return None, "unknown"
-        minor = (
-            usage.input_tokens * price["input"] + usage.output_tokens * price["output"]
-        ) // 1000
-        return minor, "estimated"
+        value = (
+            usage.input_tokens * Decimal(str(price["input"]))
+            + usage.output_tokens * Decimal(str(price["output"]))
+        ) / 1000
+        return int(value.to_integral_value(rounding=ROUND_CEILING)), "estimated"
 
     def complete(self, request: ChatRequest) -> ChatResponse:
+        """One POST only. A local request key is NOT a remote idempotency promise."""
         import httpx
 
         body = {
@@ -171,59 +182,58 @@ class DeepSeekProvider:
         }
         if request.response_json:
             body["response_format"] = {"type": "json_object"}
-        headers = {"Authorization": f"Bearer {self._api_key}"}
-        last_error: Exception | None = None
-        for attempt in range(3):  # RUNTIME 3: capped backoff, same identity
-            try:
-                response = httpx.post(
-                    f"{self._base_url}/chat/completions",
-                    json=body,
-                    headers=headers,
-                    timeout=request.timeout_seconds,
-                )
-                if response.status_code in (401, 403):
-                    raise WorkflowError(
-                        "E_ACCESS_RESTRICTED", "Model provider rejected the credential"
-                    )
-                if response.status_code == 429:
-                    raise WorkflowError(
-                        "E_RATE_LIMITED", "Model provider rate limit; wait, do not switch identity"
-                    )
-                response.raise_for_status()
-                data = response.json()
-                choice = data["choices"][0]["message"]["content"]
-                usage_raw = data.get("usage") or {}
-                usage = ChatUsage(
-                    input_tokens=int(usage_raw.get("prompt_tokens", 0)),
-                    output_tokens=int(usage_raw.get("completion_tokens", 0)),
-                )
-                cost_minor, cost_status = self._cost(usage)
-                return ChatResponse(
-                    content=choice,
-                    provider=self.name,
-                    model_or_tool=self.model,
-                    version=self.version,
-                    provider_job_id=data.get("id"),
-                    usage=usage,
-                    parameters={
-                        "temperature": request.temperature,
-                        "max_tokens": request.max_tokens,
-                        "response_format": "json_object" if request.response_json else None,
-                    },
-                    prompt_digest=request.prompt_digest(),
-                    cost_minor=cost_minor,
-                    cost_status=cost_status,
-                )
-            except WorkflowError:
-                raise
-            except httpx.TimeoutException as exc:
-                # A timed-out paid call may still have been billed: caller must
-                # record unknown, never re-issue blindly.
-                raise ProviderCallError("model call timed out", timeout=True) from exc
-            except httpx.HTTPError as exc:
-                last_error = exc
-                time.sleep(min(2**attempt, 4))
-        raise ProviderCallError(f"model call failed after retries: {type(last_error).__name__}")
+        try:
+            response = httpx.post(
+                f"{self._base_url}/chat/completions",
+                json=body,
+                headers={"Authorization": f"Bearer {self._api_key}"},
+                timeout=request.timeout_seconds,
+                follow_redirects=False,
+            )
+            if response.status_code in (400, 401, 403, 404, 422, 429):
+                raise WorkflowError("E_PROVIDER_REJECTED", "Model request was rejected")
+            if response.status_code != 200:
+                raise ProviderCallError("Provider outcome is unknown; do not retry")
+            data = response.json()
+            choice = data["choices"][0]
+            content = choice["message"]["content"]
+            if not isinstance(content, str):
+                raise ValueError("invalid content")
+            raw = data.get("usage") or {}
+            valid_usage = all(
+                type(raw.get(k)) is int and raw[k] >= 0
+                for k in ("prompt_tokens", "completion_tokens")
+            )
+            usage = ChatUsage(
+                raw.get("prompt_tokens", 0) if valid_usage else 0,
+                raw.get("completion_tokens", 0) if valid_usage else 0,
+                complete=valid_usage,
+            )
+            cost, status = self._cost(usage)
+            return ChatResponse(
+                content=content,
+                provider=self.name,
+                model_or_tool=data.get("model", self.model),
+                version=str(data.get("model", self.model)),
+                provider_job_id=data.get("id"),
+                usage=usage,
+                parameters={
+                    "temperature": request.temperature,
+                    "max_tokens": request.max_tokens,
+                    "finish_reason": choice.get("finish_reason"),
+                },
+                prompt_digest=request.prompt_digest(),
+                cost_minor=cost,
+                cost_status=status,
+            )
+        except WorkflowError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise ProviderCallError(
+                "Model call timed out; reconcile before retry", timeout=True
+            ) from exc
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ProviderCallError("Model outcome is unknown; reconcile before retry") from exc
 
 
 def build_provider(config) -> ChatProvider:
@@ -245,3 +255,32 @@ def build_provider(config) -> ChatProvider:
             base_url=config.llm_base_url,
         )
     return StubChatProvider()
+
+
+def generation_record(response, chat, request):
+    """Audit metadata, not a substitute for the durable billing gateway."""
+    from .contracts import GenerationRecord, Money, utcnow
+
+    return GenerationRecord(
+        provider=response.provider,
+        model_or_tool=response.model_or_tool,
+        version=response.version,
+        template_ref=None,
+        prompt_ref=None,
+        prompt_digest=response.prompt_digest or chat.prompt_digest(),
+        parameters={
+            "usage_input_tokens": response.usage.input_tokens,
+            "usage_output_tokens": response.usage.output_tokens,
+            "temperature": chat.temperature,
+            "request_key": chat.request_key,
+        },
+        seed=None,
+        provider_job_id=response.provider_job_id,
+        generated_at=utcnow(),
+        input_asset_refs=[],
+        usage_cost=Money(amount_minor=response.cost_minor)
+        if response.cost_minor is not None
+        else None,
+        cost_status=response.cost_status,
+        terms_ref=request.policy_bundle_ref,
+    )

@@ -1,249 +1,148 @@
-"""WF03 Script Agent tests: deterministic validation of model output."""
+"""Bound visible text in every channel; legitimate IDs do not authorize invented facts."""
 
+import copy
 import json
 from datetime import timedelta
 
-from automatic_work.config import DRAFT, RuntimeConfig
+import pytest
+from draft_helpers import script, scripting_inputs
+
 from automatic_work.contracts import utcnow
-from automatic_work.payloads import ScriptPackage
 from automatic_work.providers import StubChatProvider
 from automatic_work.scripting.agent import ScriptAdapter
-from automatic_work.scripting.markdown import render_markdown
+from automatic_work.storage import ObjectStore
 
 
-def draft_cfg():
-    return RuntimeConfig(environment=DRAFT, script_mode="real").validate()
-
-
-def make_dossier(approved_ids, claims):
-    return {
-        "research_ref": _ref("ResearchBundle", "r"),
-        "brief_ref": _ref("RunBrief", "b"),
-        "claims": claims,
-        "sources": [],
-        "approved_claim_ids": approved_ids,
-        "excluded_claim_ids": [],
-        "central_thesis": "thesis",
-        "risk_level": "low",
-        "valid_until": (utcnow() + timedelta(days=30)).isoformat(),
-        "recheck_triggers": [],
-        "review_checks": [],
-    }
-
-
-def _ref(artifact_type, prefix):
-    return {
-        "artifact_id": f"{prefix}-0001",
-        "artifact_type": artifact_type,
-        "revision": 1,
-        "schema_version": "1.0.0",
-        "uri": f"object://sha256/{'a' * 64}",
-        "sha256": "a" * 64,
-    }
-
-
-def claim(cid, status="verified", qualifiers=None, wording=None):
-    return {
-        "claim_id": cid,
-        "parent_claim_id": None,
-        "statement": f"statement of {cid}",
-        "kind": "numeric",
-        "status": status,
-        "support_source_ids": ["s1"],
-        "contradict_source_ids": [],
-        "origin_groups": ["origin-a", "origin-b"],
-        "verdict_reason": "test",
-        "allowed_wording": wording,
-        "mandatory_qualifiers": qualifiers or [],
-        "usage": "assert",
-        "calculation_ref": None,
-        "checked_at": utcnow().isoformat(),
-        "valid_until": (utcnow() + timedelta(days=30)).isoformat(),
-        "reviewer": "test",
-        "single_source_exception": None,
-    }
-
-
-def good_script(claim_ids=("c1",), qualifiers=None):
-    qualifier_text = "".join(qualifiers or [])
-    narration = f"开场白，介绍{qualifier_text}核心事实。"
-    return {
-        "title_candidates": ["标题一", "标题二"],
-        "selected_title": "标题一",
-        "premise": "解释核心事实",
-        "narrative_outline": ["引入", "展开", "收尾"],
-        "scenes": [
-            {
-                "scene_id": "S1",
-                "order": 1,
-                "purpose": "引入",
-                "target_duration_ms": 8000,
-                "narration": narration,
-                "on_screen_text": ["开场"],
-                "claim_ids": list(claim_ids),
-                "visual_kind": "diagram",
-                "visual_brief": "示意图",
-                "music_mood": "平静",
-                "transition_intent": "切入",
-                "disclosure_text": "",
-                "source_attribution": "",
-            },
-            {
-                "scene_id": "S2",
-                "order": 2,
-                "purpose": "收尾",
-                "target_duration_ms": 6000,
-                "narration": "收尾总结。",
-                "on_screen_text": [],
-                "claim_ids": [],
-                "visual_kind": "original_capture",
-                "visual_brief": "结尾画面",
-                "music_mood": "平静",
-                "transition_intent": "淡出",
-                "disclosure_text": "",
-                "source_attribution": "",
-            },
-        ],
-        "narration_full": narration + "收尾总结。",
-        "glossary": [],
-        "publication_draft": {"platform": "douyin", "draft_text": "..."},
-    }
-
-
-class FakeEnvelope:
-    def __init__(self, payload):
-        self.payload = payload
-        self.stage_id = "WF02"
-
-
-class FakeReq:
-    task_id = "t-script"
-
-    def __init__(self, refs):
-        self.input_refs = refs
-
-
-def run_script(tmp_path, dossier_payload, script_responses, provider=None):
-    from automatic_work.storage import ObjectStore
-
+def run(tmp_path, drafts, mutate_inputs=None):
     store = ObjectStore(tmp_path / "objects")
-    provider = provider or StubChatProvider(
-        [json.dumps(response, ensure_ascii=False) for response in script_responses]
+    req, inputs = scripting_inputs(store)
+    if mutate_inputs:
+        mutate_inputs(req, inputs)
+    provider = StubChatProvider(
+        [json.dumps(d, ensure_ascii=False) if not isinstance(d, str) else d for d in drafts]
     )
-    adapter = ScriptAdapter(provider=provider, config=draft_cfg())
-    req = FakeReq(
-        [
-            _ArtifactRefShim(_ref("RunBrief", "b")),
-            _ArtifactRefShim(_ref("VerifiedDossier", "d")),
-        ]
-    )
-    out = adapter.execute(
-        request=req, inputs={"WF02": FakeEnvelope(dossier_payload)}, store=store, config={}
-    )
-    if out.payload is not None:
-        ScriptPackage.model_validate(out.payload)
-    return out, store
+    return ScriptAdapter(provider=provider).execute(req, inputs, store, {}), store, provider
 
 
-class _ArtifactRefShim:
-    def __init__(self, raw):
-        from automatic_work.contracts import ArtifactRef
-
-        self._ref = ArtifactRef.model_validate(raw)
-
-    def model_dump(self, mode="json"):
-        return self._ref.model_dump(mode=mode)
-
-
-def test_valid_script_produces_package_and_markdown(tmp_path):
-    dossier = make_dossier(["c1"], [claim("c1")])
-    out, store = run_script(tmp_path, dossier, [good_script()])
+def test_valid_script_produces_package_markdown_and_asset_requests(tmp_path):
+    out, store, _ = run(tmp_path, [script()])
     assert out.error is None
-    assert out.payload["selected_title"] == "标题一"
-    assert out.payload["total_target_duration_ms"] == 14000
-    markdown_ref = out.payload["publication_draft"]["markdown_view_ref"]
-    assert markdown_ref["media_type"] == "text/markdown"
-    # markdown is derived from the same payload version
-    text = render_markdown(out.payload)
-    assert "标题一" in text and "S1" in text
+    ref = out.payload["publication_draft"]["markdown_view_ref"]
+    text = store.read(ref["uri"], ref["sha256"]).decode()
+    assert text.startswith("# 资料解读\n")  # actual Markdown bytes, not a JSON string wrapper
+    assert out.payload["asset_requests"]
+    assert out.payload["dossier_ref"]["artifact_type"] == "VerifiedDossier"
+    assert out.payload["fact_coverage"][0]["qualifiers_present"]
 
 
-def test_new_claim_ids_rejected(tmp_path):
-    """New facts must return to WF02, never enter the script (E_NEW_CLAIM rule)."""
-    dossier = make_dossier(["c1"], [claim("c1")])
-    bad = good_script()
-    bad["scenes"][0]["claim_ids"] = ["c1", "c9-new-fact"]
-    repair = good_script()
-    out, _ = run_script(tmp_path, dossier, [bad, repair])
-    # first attempt rejected; repair round succeeds with same provider budget
+def test_invalid_claim_id_can_be_repaired(tmp_path):
+    bad = script(cid="invented")
+    out, _, provider = run(tmp_path, [bad, script()])
     assert out.error is None
-    assert all("c9-new-fact" not in s["claim_ids"] for s in out.payload["scenes"])
+    assert provider._cursor == 2
 
 
-def test_new_claim_persists_after_repairs_blocks(tmp_path):
-    dossier = make_dossier(["c1"], [claim("c1")])
-    bad = good_script()
-    bad["scenes"][0]["claim_ids"] = ["c9"]
-    out, _ = run_script(tmp_path, dossier, [bad, bad, bad])  # initial + 2 repairs
-    assert out.error is not None
-    assert "unapproved claim ids" in out.error.message
+def test_unapproved_claim_ids_exhaust_repairs(tmp_path):
+    out, _, provider = run(tmp_path, [script(cid="invented")])
+    assert out.error.code == "E_HARD_CHECK"
+    assert provider._cursor == 3
+
+
+@pytest.mark.parametrize(
+    "channel", ["narration", "on_screen_text", "title", "publication", "premise", "outline"]
+)
+def test_new_fact_with_valid_claim_id_is_rejected(tmp_path, channel):
+    bad = script()
+    fake = "产品性能提高999倍，效果得到全面证明。"
+    if channel == "narration":
+        bad["scenes"][0]["narration"] += fake
+        bad["narration_full"] += fake
+    elif channel == "on_screen_text":
+        bad["scenes"][0]["on_screen_text"] = [fake]
+    elif channel == "title":
+        bad["title_candidates"] = [fake]
+        bad["selected_title"] = fake
+    elif channel == "publication":
+        bad["publication_draft"]["description"] = fake
+    elif channel == "premise":
+        bad["premise"] = fake
+    else:
+        bad["narrative_outline"] = [fake]
+    out, *_ = run(tmp_path, [bad])
     assert out.error.code == "E_HARD_CHECK"
 
 
-def test_missing_qualifier_rejected_then_repaired(tmp_path):
-    """T06: dropping a qualified claim's qualifier fails validation."""
-    dossier = make_dossier(["c1"], [claim("c1", status="qualified", qualifiers=["据官方统计"])])
-    bad = good_script()  # narration lacks the qualifier
-    good = good_script(qualifiers=["据官方统计"])
-    out, _ = run_script(tmp_path, dossier, [bad, good])
+def test_missing_claim_ids_cannot_hide_factual_narration(tmp_path):
+    bad = script()
+    bad["scenes"][0]["claim_ids"] = []
+    out, *_ = run(tmp_path, [bad])
+    assert out.error
+
+
+def test_dropped_qualifier_rejected_then_repaired(tmp_path):
+    bad = script()
+    bad["scenes"][0]["narration"] = bad["narration_full"] = "100个样本中20个通过，通过率20%。"
+    out, _, provider = run(tmp_path, [bad, script()])
     assert out.error is None
-    assert "据官方统计" in out.payload["scenes"][0]["narration"]
-    assert out.payload["fact_coverage"][0]["qualifiers_present"] == ["据官方统计"]
+    assert provider._cursor == 2
 
 
-def test_qualifier_missing_after_repairs_blocks(tmp_path):
-    dossier = make_dossier(["c1"], [claim("c1", status="qualified", qualifiers=["据官方统计"])])
-    bad = good_script()
-    out, _ = run_script(tmp_path, dossier, [bad, bad, bad])
-    assert out.error is not None
-    assert "qualifier" in out.error.message
+def test_missing_qualifier_exhausts_repairs(tmp_path):
+    bad = script()
+    bad["scenes"][0]["narration"] = bad["narration_full"] = "100个样本中20个通过，通过率20%。"
+    out, *_ = run(tmp_path, [bad])
+    assert out.error.code == "E_HARD_CHECK"
 
 
 def test_narration_mismatch_rejected(tmp_path):
-    dossier = make_dossier(["c1"], [claim("c1")])
-    bad = good_script()
-    bad["narration_full"] = "完全不同的旁白。"
-    out, _ = run_script(tmp_path, dossier, [bad, bad, bad])
-    assert out.error is not None
-    assert "narration_full" in out.error.message
+    bad = script()
+    bad["narration_full"] = "不同旁白"
+    out, *_ = run(tmp_path, [bad])
+    assert "narration_mismatch" in out.error.message
 
 
-def test_invalid_json_keeps_retrying_within_budget(tmp_path):
-    dossier = make_dossier(["c1"], [claim("c1")])
-    out, _ = run_script(tmp_path, dossier, [good_script()])
-    # provider script always returns the valid one; simulate malformed JSON:
-    from automatic_work.providers import StubChatProvider
-    from automatic_work.scripting.agent import ScriptAdapter
-    from automatic_work.storage import ObjectStore
+def test_reference_order_does_not_change_meaning(tmp_path):
+    out, *_ = run(tmp_path, [script()], lambda req, inputs: req.input_refs.reverse())
+    assert out.error is None
+    assert out.payload["brief_ref"]["artifact_type"] == "RunBrief"
+    assert out.payload["dossier_ref"]["artifact_type"] == "VerifiedDossier"
 
-    store = ObjectStore(tmp_path / "objects2")
-    adapter = ScriptAdapter(
-        provider=StubChatProvider(["not json", "still not json", "{broken"]), config=draft_cfg()
-    )
-    out2 = adapter.execute(
-        request=FakeReq([]), inputs={"WF02": FakeEnvelope(dossier)}, store=store, config={}
-    )
-    assert out2.error is not None
+
+def test_expired_dossier_blocks_before_model_call(tmp_path):
+    def expire(req, inputs):
+        inputs["WF02"].payload["valid_until"] = (utcnow() - timedelta(seconds=1)).isoformat()
+
+    out, _, provider = run(tmp_path, [script()], expire)
+    assert out.error.code == "E_EVIDENCE_EXPIRED"
+    assert provider._cursor == 0
 
 
 def test_missing_provider_blocks(tmp_path):
-    from automatic_work.scripting.agent import ScriptAdapter
-    from automatic_work.storage import ObjectStore
-
-    store = ObjectStore(tmp_path / "objects3")
-    adapter = ScriptAdapter(provider=None, config=draft_cfg())
-    dossier = make_dossier(["c1"], [claim("c1")])
-    out = adapter.execute(
-        request=FakeReq([]), inputs={"WF02": FakeEnvelope(dossier)}, store=store, config={}
-    )
+    store = ObjectStore(tmp_path / "objects")
+    req, inputs = scripting_inputs(store)
+    out = ScriptAdapter().execute(req, inputs, store, {})
     assert out.error.code == "E_CAPABILITY_UNCONFIGURED"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d["scenes"][0].update(order="one"),
+        lambda d: d["scenes"][0].update(target_duration_ms=-1),
+        lambda d: d["scenes"][0].update(target_duration_ms=60001),
+        lambda d: d.update(scenes=[None]),
+        lambda d: d.update(scenes=[copy.deepcopy(d["scenes"][0])] * 2),
+    ],
+)
+def test_malformed_scene_and_duration_are_blocked(tmp_path, mutate):
+    bad = script()
+    mutate(bad)
+    out, *_ = run(tmp_path, [bad])
+    assert out.error.code == "E_HARD_CHECK"
+
+
+def test_empty_factual_content_is_not_a_completed_script(tmp_path):
+    empty = script(text="资料摘录")
+    empty["scenes"][0]["claim_ids"] = []
+    out, *_ = run(tmp_path, [empty])
+    assert out.error.code == "E_HARD_CHECK"

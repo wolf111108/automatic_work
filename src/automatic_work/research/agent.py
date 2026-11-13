@@ -28,15 +28,39 @@ CLAIM_KINDS = ("event", "numeric", "attribution", "causal", "capability", "backg
 CONTENT_MIN_SENTENCE_CHARS = 15
 DIGEST_MAX_SENTENCES = 40
 
+# Genuine restrictions are often short ("仅限企业版", "禁止商用", "不可转售",
+# "No commercial use"). Dropping them would let claims lose their limiting
+# context, so short sentences carrying a restriction cue always stay visible.
+RESTRICTION_CUES = (
+    "仅限",
+    "禁止",
+    "不得",
+    "不可",
+    "不能",
+    "严禁",
+    "无",
+    "除",
+    "限",
+    "no ",
+    "not ",
+    "only ",
+    "禁止商用",
+)
+
+
+def _is_content_sentence(sentence: str) -> bool:
+    if len(sentence) >= CONTENT_MIN_SENTENCE_CHARS:
+        return True
+    lowered = sentence.lower()
+    return any(cue in lowered for cue in RESTRICTION_CUES)
+
 
 def content_digest_text(documents) -> str:
     """Build the untrusted data-zone digest from content-bearing sentences."""
     return "\n\n".join(
         f"[src-{i + 1}] {d.title}\n"
         + "\n".join(
-            [s for s in sentences(d.text) if len(s) >= CONTENT_MIN_SENTENCE_CHARS][
-                :DIGEST_MAX_SENTENCES
-            ]
+            [s for s in sentences(d.text) if _is_content_sentence(s)][:DIGEST_MAX_SENTENCES]
         )[:6000]
         for i, d in enumerate(documents[:8])
     )

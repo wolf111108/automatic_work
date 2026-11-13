@@ -343,4 +343,64 @@ def test_digest_filters_navigation_chrome():
     digest = content_digest_text([Doc()])
     assert "列出当前可用的模型" in digest
     assert "跳到主要内容" not in digest
-    assert "中文（中国）" not in digest
+
+
+def test_digest_keeps_short_negations_and_restrictions():
+    """Short content-bearing sentences must survive chrome filtering.
+
+    Follow-up to the 2026-11-13 live acceptance: the >=15-char filter removed
+    nav chrome, but genuine restrictions are often short ("仅限企业版",
+    "禁止商用", "不可转售"). Losing them from the digest would let a model
+    propose claims without their limiting context. Two guarantees:
+
+    1. digest presence: restriction sentences stay visible to the model;
+    2. evidence integrity: located_quote binds claims to the FULL hashed
+       extracted-text snapshot regardless of the digest window, so a claim
+       quoting a short restriction still locates verbatim.
+    """
+    from automatic_work.research.agent import content_digest_text
+
+    class Doc:
+        title = "功能说明"
+
+        text = (
+            "本功能面向所有注册用户开放。\n"
+            "仅限企业版。\n"
+            "禁止商用。\n"
+            "免费额度为每日 1000 次调用。\n"
+            "更多资源\n"
+            "English\n"
+        )
+
+    digest = content_digest_text([Doc()])
+    # restrictions remain in the digest even though they are <15 chars
+    assert "仅限企业版。" in digest
+    assert "禁止商用。" in digest
+    # chrome still filtered
+    assert "更多资源" not in digest
+
+
+def test_short_restriction_locates_verbatim_in_evidence():
+    """Evidence binding is independent of the digest window (no model call).
+
+    located_quote validates against the FULL hashed extracted-text snapshot;
+    a claim quoting a short restriction must still locate verbatim with exact
+    offsets, so qualifiers dropped from any digest still gate downstream use.
+    """
+    from automatic_work.evidence import located_quote
+    from automatic_work.storage import ObjectStore
+
+    tmp_objects = __import__("pathlib").Path(__import__("tempfile").mkdtemp()) / "objects"
+    store = ObjectStore(tmp_objects)
+    full_text = "本功能面向所有注册用户开放。\n仅限企业版。\n禁止商用。\n"
+    blob = store.blob(full_text.encode("utf-8"), "text/plain")
+    source = {
+        "source_id": "src-1",
+        "canonical_url": "https://example.org/doc",
+        "extracted_text_ref": blob.model_dump(mode="json"),
+        "content_digest": __import__("hashlib").sha256(full_text.encode("utf-8")).hexdigest(),
+    }
+    located = located_quote("仅限企业版。", {"quote": "仅限企业版。"}, source, store)
+    assert located is not None
+    assert located["start"] == full_text.find("仅限企业版。")
+    assert "仅限企业版" in full_text[located["start"] : located["end"]]

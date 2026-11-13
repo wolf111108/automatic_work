@@ -28,3 +28,31 @@
 真实模型访问、运营者确认后的价格表、真实来源身份与使用范围、实际内容质量、n8n导入/集成、腾讯云升级均未由本次修复执行。仓库早期n8n模板只有静态与接口级证据；Docker离线探针不等于n8n已验收。完整D1—D5仍未完成。
 
 严格摘录模式不提供任意自由文案的事实真值保证；直接复制来源也不能排除来源本身错误。该能力边界详见 IMPLEMENTATION。生产前仍须人工抽查与独立业务验收。
+
+
+## 真实链路验收记录（2026-11-13，v0.3.1+）
+
+环境：本地开发目录（feat/text-draft-pipeline 分支），数据目录 var/live-acceptance-001（保留）。真实只读采集 + deepseek-flash 付费生成；未部署生产、未调用抖音发布接口。
+
+| 项目 | 记录 |
+| --- | --- |
+| 代码提交 | fe20c0d（远程基线）+ a054029（导航截断修复，本地验证后推送）+ 短限制句保留修复 |
+| 测试 | 干净环境 pytest 138 项通过（含导航过滤与短限制句回归）；ruff check/format 通过 |
+| 成功运行 | run_id 75294ec1-176d-44cd-a1fa-ed81b3dd717c（key live-acceptance-001-r3） |
+| 阶段结果 | WF00—WF03 全 succeeded；run completed；WF04—WF11 planned |
+| 来源 | https://api-docs.deepseek.com/zh-cn/api/list-models/（单源，primary，origin=deepseek-official-api-docs），快照与提取文本哈希留存 |
+| 模型调用 | WF01 853in/1031out=1分；WF03 1791in/3871out=4分；provider=deepseek，cost_status=estimated |
+| 费用口径 | 程序估算 0.05 元（价格表：输入0.2/输出0.8 分每千token，高峰未计缓存）；人工核验实付 0.04 元；两者分别保留 |
+| 调试成本（单列，不计入生产） | 失败运行 r1/r2 账内 4 分（已结算关闭）；诊断直连调用 3 次约 7 分绕过账本，需与供应商账单人工核对 |
+| 对账 | reconcile：unknown_costs=0，unknown_reservations=0，expired_leases=0 |
+| 导出 | export-001/：ScriptPackage.json + script.md（两句原句归属转述，证据 offset 343/636 逐字命中来源快照，claim_ids ⊆ 获准集） |
+
+过程发现并修复的缺陷：
+1. 工具循环摘要取前 12 句，文档站导航文字挤掉正文 → 模型正确拒编造返回空 claims → E_SOURCE_INSUFFICIENT。修复：content_digest_text 过滤短句并保留含限制词（仅限/禁止/不得/不可/无等）的短句，语言无关、无站点硬编码（a054029 + 后续补充）。
+2. 运营参数：AW_TOOL_MAX_CALLS 为抓取+模型调用合并限额，需 ≥6 才能容纳 fetch→done 循环。
+
+已知限制（本记录不掩盖）：
+- 严格摘录模式产物表达生硬，属于下一阶段表达质量问题，不以放宽事实门槛换取。
+- 密钥经附件通道传输，已要求轮换；旧密钥撤销前不再执行付费测试。
+- 证据单源（qualified/attribution），独立交叉核验路径未在本条验收中执行。
+- 原始数据库、模型完整响应、密钥文件留在运行目录，不提交仓库。

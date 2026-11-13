@@ -306,3 +306,41 @@ def test_tool_loop_respects_call_limit(tmp_path):
     assert result.error.code == "E_SOURCE_INSUFFICIENT"
     calls = engine.ledger.provider_calls(run_id)
     assert len(calls) == 0
+
+
+def test_digest_filters_navigation_chrome():
+    """Nav-heavy pages must not crowd real content out of the model digest.
+
+    Live acceptance (2026-11-13) found the first-12-sentences window handed the
+    model only language switchers and skip links, so it correctly refused to
+    fabricate claims. Content-bearing filtering must expose the real prose.
+    """
+    from automatic_work.research.agent import content_digest_text
+
+    class Doc:
+        title = "获取模型列表 | DeepSeek API Docs"
+
+        text = (
+            "跳到主要内容\n"
+            "Search / Fetch API 已上线，使用自研搜索引擎，支持网页搜索与抓取，\n"
+            "点此查看使用指南\n"
+            "DeepSeek API 文档\n"
+            "更多资源\n"
+            "实用集成\n"
+            "API 服务状态\n"
+            "常见问题\n"
+            "中文（中国）\n"
+            "English\n"
+            "开放平台\n"
+            "获取模型列表\n"
+            "获取模型列表\n"
+            "获取模型列表\n"
+            "列出当前可用的模型，并提供各模型的元数据：展示名称、上下文窗口、"
+            "输出上限、支持的输入/输出模态、支持的推理强度档位。\n"
+            "描述一个可通过 API 使用的 DeepSeek 模型。\n"
+        )
+
+    digest = content_digest_text([Doc()])
+    assert "列出当前可用的模型" in digest
+    assert "跳到主要内容" not in digest
+    assert "中文（中国）" not in digest
